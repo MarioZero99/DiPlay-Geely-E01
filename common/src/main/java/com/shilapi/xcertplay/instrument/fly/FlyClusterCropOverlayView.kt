@@ -227,11 +227,8 @@ internal class FlyClusterCropOverlayView(
 
             canvas.drawRect(left, top, right, bottom, borderPaint)
 
-            val label = String.format(
-                Locale.US,
-                "仪表镜像 %.2f×",
-                current.zoomPercent / 100f,
-            )
+            val zoomText = String.format(Locale.US, "%.2f×", current.zoomPercent / 100f)
+            val label = context.getString(R.string.cluster_crop_badge, zoomText)
             val padX = 10f * resources.displayMetrics.density
             val padY = 6f * resources.displayMetrics.density
             val textW = badgeTextPaint.measureText(label)

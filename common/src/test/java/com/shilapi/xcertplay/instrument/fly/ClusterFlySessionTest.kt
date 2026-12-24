@@ -27,6 +27,7 @@ class ClusterFlySessionTest {
 
     private fun pushing(): ClusterFlySession {
         session.onLeft(1_000L, openConditions())
+        session.onFlyScheduled(2_000L)
         session.onWaitTimeout(2_000L)
         session.onDisplayReady(2_050L)
         return session
@@ -43,6 +44,7 @@ class ClusterFlySessionTest {
     @Test
     fun `a wait with no display starts nothing`() {
         session.onLeft(1_000L, openConditions())
+        session.onFlyScheduled(2_000L)
         val late = session.onWaitTimeout(2_000L)
         assertFalse(late.push)
         assertEquals(FlyPhase.WAITING_FOR_VIDEO, late.phase)
@@ -77,6 +79,7 @@ class ClusterFlySessionTest {
     @Test
     fun `a display under radar is refused`() {
         session.onLeft(1_000L, openConditions())
+        session.onFlyScheduled(2_000L)
         session.onWaitTimeout(2_000L)
         session.onSafety(openConditions(radar = true), 2_020L)
 
@@ -148,6 +151,7 @@ class ClusterFlySessionTest {
     @Test
     fun `abort from waiting returns to idle with nav off retraction and no fly right`() {
         session.onLeft(1_000L, openConditions())
+        session.onFlyScheduled(2_000L)
         session.onWaitTimeout(2_000L)
         assertEquals(FlyPhase.WAITING_FOR_VIDEO, session.currentPhase)
 
@@ -172,6 +176,7 @@ class ClusterFlySessionTest {
         val now = 10_000L
         val opened = session.onLeft(now, openConditions())
         val due = opened.steps.first { it.command == FlyCommand.FLY_LEFT }.sendAtMillis
+        session.onFlyScheduled(due)
         assertEquals(FlyPhase.ARMING, session.onWaitTimeout(due - 1).phase)
         assertEquals(FlyPhase.WAITING_FOR_VIDEO, session.onWaitTimeout(due).phase)
         val effect = session.onDisplayReady(due + 1)

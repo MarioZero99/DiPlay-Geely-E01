@@ -125,4 +125,38 @@ class CarPlayRouteGuidanceStateTest {
         assertTrue(state.current.routeActive)
         assertEquals(300, state.current.distanceMeters)
     }
+
+    @Test
+    fun partialManeuverUpdatePreservesOmittedFields() {
+        val state = CarPlayRouteGuidanceState()
+        state.accept(
+            frame(
+                CarPlayRouteGuidanceState.ROUTE_GUIDANCE_UPDATE,
+                tlv(1, byteArrayOf(1)),
+                tlv(10, u32(100)),
+                tlv(13, u16(5)),
+            ),
+        )
+        state.accept(
+            frame(
+                CarPlayRouteGuidanceState.ROUTE_GUIDANCE_MANEUVER_UPDATE,
+                tlv(1, u16(5)),
+                tlv(3, byteArrayOf(2)), // right turn
+                tlv(4, "Old Rd".toByteArray(Charsets.UTF_8)),
+                tlv(8, byteArrayOf(1)), // left-hand traffic
+            ),
+        )
+
+        val partial = state.accept(
+            frame(
+                CarPlayRouteGuidanceState.ROUTE_GUIDANCE_MANEUVER_UPDATE,
+                tlv(1, u16(5)),
+                tlv(4, "New Rd".toByteArray(Charsets.UTF_8)),
+            ),
+        )
+        assertNotNull(partial)
+        assertEquals(2, partial!!.maneuverType)
+        assertEquals(1, partial.drivingSide)
+        assertEquals("New Rd", partial.roadName)
+    }
 }

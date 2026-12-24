@@ -123,6 +123,11 @@ object ClusterFlyMcu {
         return send1899(active, resolved) && send1899Guide(active, resolved)
     }
 
+    /** Separate opcode outcomes for `NAV_ON` / `NAV_OFF` diagnostics. */
+    data class NavMcuResult(val ok1899: Boolean, val ok1900: Boolean) {
+        val allOk: Boolean get() = ok1899 && ok1900
+    }
+
     /**
      * Full E01 cold-start navigation init verified against Xingrui `IPKServer`/`Extraservice` and
      * `06Link`: `1899 [15, 0]` -> `1899 [6, 1]` -> `1900 [1, 1]` -> `1899` bootstrap TBT frames.
@@ -130,35 +135,41 @@ object ClusterFlyMcu {
      * Pass `includeTbtBox = false` to test whether the MCU keeps Display 1 open via `1900 [1, 1]`
      * and `1885 [74, 1]` without bringing up the native top-center `1899` TBT overlay.
      */
-    fun sendNavInit(includeTbtBox: Boolean = true, binder: IBinder? = lookup()): Boolean {
-        val resolved = binder ?: return false
-        var ok = true
+    fun sendNavInit(includeTbtBox: Boolean = true, binder: IBinder? = lookup()): Boolean =
+        sendNavInitDetailed(includeTbtBox, binder).allOk
+
+    fun sendNavInitDetailed(includeTbtBox: Boolean = true, binder: IBinder? = lookup()): NavMcuResult {
+        val resolved = binder ?: return NavMcuResult(ok1899 = false, ok1900 = false)
+        var ok1899 = true
         if (includeTbtBox) {
-            ok = send(OPCODE_1899, byteArrayOf(15, 0), resolved)
-            ok = send1899(true, resolved) && ok
+            ok1899 = send(OPCODE_1899, byteArrayOf(15, 0), resolved)
+            ok1899 = send1899(true, resolved) && ok1899
         }
-        ok = send1900(true, resolved) && ok
+        val ok1900 = send1900(true, resolved)
         if (includeTbtBox) {
             for (frame in guideFrames1899(true)) {
-                ok = send(OPCODE_1899, frame, resolved) && ok
+                ok1899 = send(OPCODE_1899, frame, resolved) && ok1899
             }
         }
-        return ok
+        return NavMcuResult(ok1899 = ok1899, ok1900 = ok1900)
     }
 
     /**
      * Full E01 navigation teardown: `1899` reset frames (with `[15, 1]` finish flag and 5-byte
      * UTF-16LE space) -> `1899 [6, 0]` -> `1900 [1, 0]`.
      */
-    fun sendNavCleanup(binder: IBinder? = lookup()): Boolean {
-        val resolved = binder ?: return false
-        var ok = true
+    fun sendNavCleanup(binder: IBinder? = lookup()): Boolean =
+        sendNavCleanupDetailed(binder).allOk
+
+    fun sendNavCleanupDetailed(binder: IBinder? = lookup()): NavMcuResult {
+        val resolved = binder ?: return NavMcuResult(ok1899 = false, ok1900 = false)
+        var ok1899 = true
         for (frame in guideFrames1899(false)) {
-            ok = send(OPCODE_1899, frame, resolved) && ok
+            ok1899 = send(OPCODE_1899, frame, resolved) && ok1899
         }
-        ok = send1899(false, resolved) && ok
-        ok = send1900(false, resolved) && ok
-        return ok
+        ok1899 = send1899(false, resolved) && ok1899
+        val ok1900 = send1900(false, resolved)
+        return NavMcuResult(ok1899 = ok1899, ok1900 = ok1900)
     }
 
     private fun send(opcode: Int, payload: ByteArray, binder: IBinder?): Boolean {

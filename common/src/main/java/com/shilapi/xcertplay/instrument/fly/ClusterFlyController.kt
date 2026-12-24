@@ -12,20 +12,18 @@ fun interface FlyCommandSink {
 }
 
 /**
- * Joins the three-finger gesture, the Display 1 Presentation mirror, and the OEM `1885 [74, 1/2]`
- * cluster page switch.
+ * Coordinates the three-finger gesture, the Display 1 `FlyClusterPresentation` mirror, and the
+ * Xingrui E01 MCU cluster sequence (`1899` / `1900` / `AlbumShowBroadcast` / `1885 [74, 1/2]`).
  *
- * Mirrors the verified OEM Amap flow (`amap_cluster_20261126.log`):
- * 1. Does NOT pre-arm `1900`, `1887`, or synthetic `1899` TBT frames on CarPlay start, so the
- *    cluster's normal music/lyrics widget is untouched and system `MultiGestureMonitor` drops any
- *    three-finger swipe before Display 1 has live video.
+ * Flow:
+ * 1. Does NOT arm the cluster on CarPlay start so the OEM music widget stays untouched.
  * 2. On three-finger left swipe, opens `FlyClusterPresentation` on Display 1 and waits for the
- *    first real CarPlay video frame (`onMirrorReady`).
- * 3. Only after Display 1 is actively rendering frames does it send `NAV_ON` (`EXTRA_STATE=10`)
- *    followed by `FLY_LEFT` (`ThreeFingerReceiver` -> `1885 [74, 1]`), with a direct `1885`
- *    fallback if `ThreeFingerReceiver` misses or denies the broadcast.
- * 4. On three-finger right swipe or CarPlay end, sends `FLY_RIGHT` (`1885 [74, 2]`), tears down
- *    the Display 1 Presentation, and clears `isNavigation` (`NAV_OFF`, `EXTRA_STATE=12`).
+ *    first real video frame (`onMirrorReady`).
+ * 3. Only after Display 1 renders a frame does it dispatch `NAV_ON` (off-thread, without holding
+ *    [lock]) followed by `FLY_LEFT` (`1885 [74, 1]`) after [ClusterFlySequencer.NAV_TO_FLY_DELAY_MILLIS].
+ *    If `NAV_ON` fails, `FLY_LEFT` is cancelled and the session aborts cleanly.
+ * 4. On three-finger right swipe, radar/ECall, or CarPlay end, sends `FLY_RIGHT` (`1885 [74, 2]`),
+ *    dismisses Display 1, and sends `NAV_OFF` (`1899` reset + `1900 [1, 0]` + album restore).
  */
 class ClusterFlyController(
     private val commands: FlyCommandSink,
@@ -49,18 +47,10 @@ class ClusterFlyController(
      */
     private val onPictureFailed: (String) -> Unit = {},
     /**
-     * Asks Extra's logcat whether `ThreeFingerReceiver` actually wrote `1885`. Defaults to
-     * synchronous confirmation for unit tests.
+     * Serial background executor for all Binder IPC (`NAV_ON`, `NAV_OFF`, `FLY_LEFT`, `FLY_RIGHT`).
+     * Defaults to inline execution for synchronous unit tests.
      */
-    private val confirmPage: (FlyCommand, (PageWitness) -> Unit) -> Unit = { command, report ->
-        val proof = if (command == FlyCommand.FLY_LEFT) PageProof.OPENED else PageProof.CLOSED
-        report(PageWitness(proof))
-    },
-    /**
-     * Direct `RpcService` opcode `1885 [74, 1/2]` fallback when `ThreeFingerReceiver` misses or
-     * denies the broadcast. Defaults to `false` in unit tests unless overridden.
-     */
-    private val sendDirect1885: (Boolean) -> Boolean = { false },
+    private val executeCommand: (() -> Unit) -> Unit = { action -> action() },
 ) {
 
     private val session = ClusterFlySession(log)
@@ -69,7 +59,7 @@ class ClusterFlyController(
     val phase: FlyPhase
         get() = session.currentPhase
 
-    /** The one lock. Taken by gestures, safety broadcasts and the mirror's callbacks. */
+    /** The one lock. Never held while running Binder IPC in [commands]. */
     private val lock = Any()
 
     /** Before any command has been sent. Not `0`: uptime can legitimately start there. */
@@ -99,15 +89,19 @@ class ClusterFlyController(
             when (decision) {
                 Decision.FLY_LEFT -> {
                     log(ClusterFlyLog.gesture(FlyDirection.LEFT))
-                    if (session.currentPhase == FlyPhase.PUSHING &&
-                        (lastCommandAt == NO_TIME || now - lastCommandAt >= ClusterFlyGate.MIN_COMMAND_INTERVAL_MILLIS)
-                    ) {
+                    if (session.currentPhase == FlyPhase.PUSHING) {
+                        val block = ClusterFlyGate.decide(conditions(now))
+                        if (block != FlyBlock.NONE) {
+                            log(ClusterFlyLog.blocked(block))
+                            ClusterFlyWarning.text(block)?.let(::warn)
+                            return
+                        }
                         // Allow re-sending 1885 [74, 1] if the cluster exited HDMI on its own.
-                        sendStep(FlyStep(FlyCommand.FLY_LEFT, now))
+                        dispatchStep(FlyStep(FlyCommand.FLY_LEFT, now), generation, retryInPushing = true)
                         return
                     }
                     val effect = session.onLeft(now, conditions(now))
-                    effect.warning?.let { block -> ClusterFlyWarning.text(block)?.let(showWarning) }
+                    effect.warning?.let { block -> ClusterFlyWarning.text(block)?.let(::warn) }
                     if (effect.steps.isEmpty()) return
 
                     generation++
@@ -130,7 +124,7 @@ class ClusterFlyController(
                     val effect = session.onRight(now, conditions(now))
                     handle(effect)
                     if (effect.phase == FlyPhase.CLOSING) {
-                        onGiveUp()
+                        giveUpOnMain()
                     }
                 }
 
@@ -154,7 +148,7 @@ class ClusterFlyController(
                         return@synchronized
                     }
                     onPictureFailed("frame")
-                    onMirrorFailed()
+                    onMirrorFailedLocked()
                 }
             }
         }
@@ -163,6 +157,7 @@ class ClusterFlyController(
     /**
      * The first real video frame reached Display 1 (HDMI is live).
      * Now — and only now — arm `isNavigation` (`NAV_ON`) and ask the cluster to switch (`1885`).
+     * Never blocks the GL thread on Binder IPC.
      */
     fun onMirrorReady() {
         synchronized(lock) {
@@ -172,9 +167,11 @@ class ClusterFlyController(
                 waitingMirrorForLeft = false
                 if (session.currentPhase == FlyPhase.ARMING) {
                     val now = clock()
+                    val flyAt = now + ClusterFlySequencer.NAV_TO_FLY_DELAY_MILLIS
+                    session.onFlyScheduled(flyAt)
                     val steps = listOf(
                         FlyStep(FlyCommand.NAV_ON, now),
-                        FlyStep(FlyCommand.FLY_LEFT, now + ClusterFlySequencer.NAV_TO_FLY_DELAY_MILLIS),
+                        FlyStep(FlyCommand.FLY_LEFT, flyAt),
                     )
                     scheduleSteps(steps)
                 }
@@ -195,19 +192,24 @@ class ClusterFlyController(
      */
     fun onMirrorFailed() {
         synchronized(lock) {
-            videoTimeoutGeneration++
-            mirrorReady = false
-            if (waitingMirrorForLeft) {
-                waitingMirrorForLeft = false
-                abortSession("mirror failed")
-                return
-            }
-            val current = session.currentPhase
-            if (current != FlyPhase.WAITING_FOR_VIDEO && current != FlyPhase.PUSHING) return
-            val effect = session.onRight(clock(), conditions(clock()))
-            handle(effect)
-            onGiveUp()
+            onMirrorFailedLocked()
         }
+    }
+
+    private fun onMirrorFailedLocked() {
+        videoTimeoutGeneration++
+        mirrorReady = false
+        if (waitingMirrorForLeft) {
+            waitingMirrorForLeft = false
+            abortSession("mirror failed")
+            return
+        }
+        val current = session.currentPhase
+        if (current != FlyPhase.WAITING_FOR_VIDEO && current != FlyPhase.PUSHING) return
+        val now = clock()
+        val effect = session.onRight(now, conditions(now))
+        handle(effect)
+        giveUpOnMain()
     }
 
     fun onRadar(active: Boolean) {
@@ -248,7 +250,7 @@ class ClusterFlyController(
             carPlayActive = false
             handle(effect)
         }
-        onGiveUp()
+        giveUpOnMain()
     }
 
     /** The Activity is going away: no warning, no commands, no sockets. */
@@ -272,9 +274,10 @@ class ClusterFlyController(
                 videoTimeoutGeneration++
                 mirrorReady = false
                 if (session.currentPhase == FlyPhase.PUSHING) {
-                    val effect = session.onRight(clock(), conditions(clock()))
+                    val now = clock()
+                    val effect = session.onRight(now, conditions(now))
                     handle(effect)
-                    onGiveUp()
+                    giveUpOnMain()
                 } else {
                     abortSession(reason)
                 }
@@ -294,8 +297,16 @@ class ClusterFlyController(
         },
     )
 
+    private fun warn(text: String) {
+        onMain { showWarning(text) }
+    }
+
+    private fun giveUpOnMain() {
+        onMain { onGiveUp() }
+    }
+
     private fun handle(effect: FlyEffect) {
-        effect.warning?.let { block -> ClusterFlyWarning.text(block)?.let(showWarning) }
+        effect.warning?.let { block -> ClusterFlyWarning.text(block)?.let(::warn) }
         if (effect.steps.isNotEmpty()) {
             scheduleSteps(effect.steps)
         }
@@ -307,70 +318,75 @@ class ClusterFlyController(
         for (step in steps) {
             val delay = (step.sendAtMillis - clock()).coerceAtLeast(0L)
             if (delay == 0L) {
-                sendStep(step)
+                dispatchStep(step, expected, retryInPushing = false)
             } else {
                 postDelayed(delay) {
                     synchronized(lock) {
-                        if (generation == expected) sendStep(step)
+                        if (generation == expected) {
+                            dispatchStep(step, expected, retryInPushing = false)
+                        }
                     }
                 }
             }
         }
     }
 
-    private fun sendStep(step: FlyStep) {
+    /**
+     * Dispatches [step] to [executeCommand] so Binder IPC never blocks the GL thread or holds
+     * [lock]. Updates state-machine transitions under [lock] once the send completes.
+     */
+    private fun dispatchStep(step: FlyStep, expectedGeneration: Int, retryInPushing: Boolean) {
         log(ClusterFlyLog.command(step.command))
-        val now = clock()
-        val ok = commands.send(step.command)
-        if (!step.retraction && (step.command == FlyCommand.FLY_LEFT || step.command == FlyCommand.FLY_RIGHT)) {
-            lastCommandAt = now
-        }
-        if (step.command == FlyCommand.FLY_LEFT) {
-            if (ok) {
-                emitChain(FlyChainLog.OK, null, FlyChainLog.TRUE)
-                handle(session.onWaitTimeout(clock()))
-                promoteToPushing()
-            } else {
-                emitChain(FlyChainLog.FAIL, "1885", FlyChainLog.FALSE)
-                abortSession("1885 left false")
+        executeCommand {
+            val ok = commands.send(step.command)
+            val sentAt = clock()
+            synchronized(lock) {
+                if (ok && !step.retraction && (step.command == FlyCommand.FLY_LEFT || step.command == FlyCommand.FLY_RIGHT)) {
+                    lastCommandAt = sentAt
+                }
+                if (generation != expectedGeneration) return@synchronized
+                onStepResultLocked(step, ok, sentAt, retryInPushing)
             }
-            return
-        }
-        if (step.command == FlyCommand.FLY_RIGHT) {
-            return
-        }
-        if (step.command == FlyCommand.NAV_OFF) {
-            session.onWaitTimeout(clock())
         }
     }
 
-    private fun applyOpenWitness(witness: PageWitness) {
-        log(ClusterFlyLog.page(witness.proof))
-        when (witness.proof) {
-            PageProof.OPENED -> {
-                emitChain(FlyChainLog.OK, null, FlyChainLog.TRUE)
-                promoteToPushing()
+    private fun onStepResultLocked(step: FlyStep, ok: Boolean, now: Long, retryInPushing: Boolean) {
+        when (step.command) {
+            FlyCommand.NAV_ON -> {
+                if (!ok) {
+                    generation++
+                    abortSession("nav_on failed")
+                }
             }
-            PageProof.UNCONFIRMED -> {
-                emitChain(FlyChainLog.UNCONFIRMED, null, FlyChainLog.UNCONFIRMED)
-                promoteToPushing()
-            }
-            else -> {
-                if (sendDirect1885(true)) {
+
+            FlyCommand.FLY_LEFT -> {
+                if (ok) {
                     emitChain(FlyChainLog.OK, null, FlyChainLog.TRUE)
+                    handle(session.onWaitTimeout(now))
                     promoteToPushing()
                 } else {
                     emitChain(FlyChainLog.FAIL, "1885", FlyChainLog.FALSE)
-                    abortSession("page ${witness.proof.name.lowercase()}")
+                    if (retryInPushing || session.currentPhase == FlyPhase.PUSHING) {
+                        // A failed resend while PUSHING must leave PUSHING and clean up Display 1.
+                        waitingMirrorForLeft = false
+                        mirrorReady = false
+                        videoTimeoutGeneration++
+                        giveUpOnMain()
+                        val effect = session.onRight(now, conditions(now))
+                        warn(ClusterFlyWarning.pageUnchanged())
+                        handle(effect)
+                    } else {
+                        abortSession("1885 left false")
+                    }
                 }
             }
-        }
-    }
 
-    private fun completeOpenDirect() {
-        handle(session.onWaitTimeout(clock()))
-        emitChain(FlyChainLog.OK, null, FlyChainLog.TRUE)
-        promoteToPushing()
+            FlyCommand.FLY_RIGHT -> Unit
+
+            FlyCommand.NAV_OFF -> {
+                session.onWaitTimeout(now)
+            }
+        }
     }
 
     private fun promoteToPushing() {
@@ -404,11 +420,11 @@ class ClusterFlyController(
         waitingMirrorForLeft = false
         mirrorReady = false
         videoTimeoutGeneration++
-        onGiveUp()
+        giveUpOnMain()
         val effect = session.onAbort(clock())
         if (effect.steps.isEmpty()) return
         log(ClusterFlyLog.abort(reason))
-        showWarning(ClusterFlyWarning.pageUnchanged())
+        warn(ClusterFlyWarning.pageUnchanged())
         handle(effect)
     }
 
@@ -418,15 +434,12 @@ class ClusterFlyController(
         val effect = session.onSafety(conditions(now), now)
         handle(effect)
         if (effect.phase == FlyPhase.CLOSING) {
-            onGiveUp()
+            giveUpOnMain()
         }
     }
 
     private companion object {
         const val NO_TIME = Long.MIN_VALUE
-
-        /** How long Extra's log has to answer before the page is treated as unconfirmed. */
-        const val WITNESS_ASK_TIMEOUT_MILLIS = 3_000L
 
         /** How long Display 1 has to yield a Surface after `presentation.show()`. */
         const val VIDEO_ASK_TIMEOUT_MILLIS = 3_000L

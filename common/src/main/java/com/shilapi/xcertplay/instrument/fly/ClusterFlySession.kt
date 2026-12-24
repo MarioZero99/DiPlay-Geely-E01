@@ -29,7 +29,11 @@ class ClusterFlySession(
     private var phase = FlyPhase.IDLE
     private var loggedPhase = FlyPhase.IDLE
 
-    /** When the `FLY_LEFT` step is due; the wait for confirmation starts after it. */
+    /**
+     * When `FLY_LEFT` (`1885 [74, 1]`) is actually due. Stays [NO_TIME] while waiting for Display 1
+     * to produce its first frame so a slow first frame never advances prematurely to
+     * [FlyPhase.WAITING_FOR_VIDEO] and causes a spurious `FLY_RIGHT`.
+     */
     private var flyStepAt = NO_TIME
 
     /** When the last close command is due, after which the layer is back to idle. */
@@ -55,8 +59,17 @@ class ClusterFlySession(
 
         val steps = ClusterFlySequencer.open(nowMillis, conditions)
         phase = FlyPhase.ARMING
-        flyStepAt = steps.first { it.command == FlyCommand.FLY_LEFT }.sendAtMillis
+        // Do not start the FLY_LEFT countdown yet; the controller calls onFlyScheduled() once
+        // Display 1 delivers its first frame and NAV_ON/FLY_LEFT are actually scheduled.
+        flyStepAt = NO_TIME
         return effect(steps = steps)
+    }
+
+    /** Records when the real `FLY_LEFT` (`1885 [74, 1]`) step is scheduled after Display 1 is live. */
+    fun onFlyScheduled(flySendAtMillis: Long) {
+        if (phase == FlyPhase.ARMING) {
+            flyStepAt = flySendAtMillis
+        }
     }
 
     fun onRight(nowMillis: Long, conditions: FlyConditions): FlyEffect {
@@ -143,8 +156,8 @@ class ClusterFlySession(
     }
 
     /**
-     * Display 1 never produced a frame or `1885 [74, 1]` was refused: return to IDLE and clear
-     * `isNavigation` without sending `FLY_RIGHT`.
+     * Display 1 never produced a frame, `NAV_ON` failed, or `1885 [74, 1]` was refused: return to
+     * IDLE and clear `isNavigation` without sending `FLY_RIGHT`.
      */
     fun onAbort(nowMillis: Long): FlyEffect {
         if (phase != FlyPhase.ARMING && phase != FlyPhase.WAITING_FOR_VIDEO) {

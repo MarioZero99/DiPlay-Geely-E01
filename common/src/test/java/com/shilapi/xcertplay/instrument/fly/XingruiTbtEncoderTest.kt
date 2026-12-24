@@ -88,4 +88,33 @@ class XingruiTbtEncoderTest {
         assertArrayEquals(byteArrayOf(15, 1), frames.first { it[0].toInt() == 15 })
         assertArrayEquals(byteArrayOf(14, 2, 0x11, 0x20, 0x00), frames.first { it[0].toInt() == 14 })
     }
+
+    @Test
+    fun diffClearsRemovedRemainingDistanceAndEta() {
+        val withValues = XingruiTbtEncoder.encode(
+            CarPlayRouteGuidance(
+                routeActive = true,
+                maneuverType = 1,
+                distanceMeters = 200,
+                remainingMeters = 1500L,
+                remainingSeconds = 180L,
+                roadName = "顺通路",
+            ),
+        )
+        val withoutOptionals = XingruiTbtEncoder.encode(
+            CarPlayRouteGuidance(
+                routeActive = true,
+                maneuverType = 1,
+                distanceMeters = 200,
+                remainingMeters = null,
+                remainingSeconds = null,
+                roadName = "顺通路",
+            ),
+        )
+        val delta = XingruiTbtEncoder.diff(withValues, withoutOptionals)
+        assertArrayEquals(byteArrayOf(8, 0), delta.first { it[0].toInt() == 8 })
+        assertArrayEquals(byteArrayOf(9, 0, 0), delta.first { it[0].toInt() == 9 })
+        assertArrayEquals(byteArrayOf(12, 0, 0), delta.first { it[0].toInt() == 12 })
+        assertArrayEquals(byteArrayOf(15, 0), delta.first { it[0].toInt() == 15 })
+    }
 }

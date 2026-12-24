@@ -162,8 +162,8 @@ class CarPlayRouteGuidanceState {
     private fun parseManeuverUpdate(payload: ByteArray): CarPlayRouteGuidance? {
         var index: Int? = null
         var type: Int? = null
-        var side = 0
-        var road = ""
+        var side: Int? = null
+        var road: String? = null
 
         var offset = 0
         while (offset + 4 <= payload.size) {
@@ -190,8 +190,16 @@ class CarPlayRouteGuidanceState {
             offset += length
         }
 
-        if (index != null && type != null) {
-            maneuvers[index] = Maneuver(type = type, drivingSide = side, roadName = road)
+        if (index != null) {
+            val existing = maneuvers[index]
+            val mergedType = type ?: existing?.type
+            if (mergedType != null) {
+                maneuvers[index] = Maneuver(
+                    type = mergedType,
+                    drivingSide = side ?: existing?.drivingSide ?: 0,
+                    roadName = road ?: existing?.roadName ?: "",
+                )
+            }
             if (maneuvers.size > MAX_CACHED_MANEUVERS) {
                 val keep = activeIndex
                 maneuvers.keys.filter { it != keep && it != index }.take(maneuvers.size - MAX_CACHED_MANEUVERS).forEach {

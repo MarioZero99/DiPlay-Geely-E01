@@ -57,13 +57,26 @@ object XingruiTbtEncoder {
 
     /**
      * Returns only the changed sub-commands compared to [previous], avoiding unnecessary UTF-16LE
-     * road-name reassembly when only distance or ETA ticked. Always includes `[15, 0]` when any
-     * guidance field changed.
+     * road-name reassembly when only distance or ETA ticked. Also emits zeroed clear frames when
+     * optional fields (total/next distance or ETA) disappear between updates, and always includes
+     * `[15, 0]` when any guidance field changed.
      */
     fun diff(previous: List<ByteArray>?, next: List<ByteArray>): List<ByteArray> {
         if (previous == null) return next
         val textChanged = !sameGroup(previous, next, SUB_ROAD_LEN, SUB_ROAD_CHUNK)
-        var anyChanged = textChanged
+        val removedClears = ArrayList<ByteArray>(5)
+        if (hasSub(previous, SUB_TOTAL_UNIT) && !hasSub(next, SUB_TOTAL_UNIT)) {
+            removedClears.add(byteArrayOf(SUB_TOTAL_UNIT.toByte(), 0))
+            removedClears.add(byteArrayOf((SUB_TOTAL_UNIT + 1).toByte(), 0, 0))
+        }
+        if (hasSub(previous, SUB_NEXT_UNIT) && !hasSub(next, SUB_NEXT_UNIT)) {
+            removedClears.add(byteArrayOf(SUB_NEXT_UNIT.toByte(), 1))
+            removedClears.add(byteArrayOf((SUB_NEXT_UNIT + 1).toByte(), 0, 0))
+        }
+        if (hasSub(previous, SUB_ETA_MINUTES) && !hasSub(next, SUB_ETA_MINUTES)) {
+            removedClears.add(byteArrayOf(SUB_ETA_MINUTES.toByte(), 0, 0))
+        }
+        var anyChanged = textChanged || removedClears.isNotEmpty()
         for (packet in next) {
             val sub = packet[0].toInt() and 0xFF
             if (sub < SUB_ROAD_LEN || sub > SUB_FINISH) {
@@ -71,7 +84,8 @@ object XingruiTbtEncoder {
             }
         }
         if (!anyChanged) return emptyList()
-        val out = ArrayList<ByteArray>(next.size)
+        val out = ArrayList<ByteArray>(next.size + removedClears.size)
+        out.addAll(removedClears)
         for (packet in next) {
             val sub = packet[0].toInt() and 0xFF
             val include = when (sub) {
@@ -83,6 +97,9 @@ object XingruiTbtEncoder {
         }
         return out
     }
+
+    private fun hasSub(packets: List<ByteArray>, sub: Int): Boolean =
+        packets.any { (it[0].toInt() and 0xFF) == sub }
 
     /** Maps Apple iAP2 maneuver type + driving side to Xingrui E01 `IPKServer` arrow icon ID. */
     fun icon(appleType: Int, drivingSide: Int): Int {

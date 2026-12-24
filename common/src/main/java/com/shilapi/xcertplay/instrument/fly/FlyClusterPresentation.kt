@@ -24,15 +24,16 @@ import android.widget.FrameLayout
 internal class FlyClusterPresentation(
     context: Context,
     display: Display,
+    private val useOverlayType: Boolean = true,
     private val onSurface: (Surface?) -> Unit,
 ) : Presentation(context, display) {
-    /** Applied window type (2002 = TYPE_PHONE on API <= 25, or default if rejected). */
+    /** Applied window type (2002 = TYPE_PHONE on API <= 25, or default if fallback is used). */
     var appliedWindowType: Int = -1
         private set
 
     init {
         @Suppress("DEPRECATION")
-        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.N_MR1) {
+        if (useOverlayType && Build.VERSION.SDK_INT <= Build.VERSION_CODES.N_MR1) {
             runCatching {
                 window?.setType(WindowManager.LayoutParams.TYPE_PHONE)
             }

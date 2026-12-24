@@ -10,14 +10,9 @@ class ClusterFlyControllerTest {
 
     private class Harness(
         private val sendResult: (FlyCommand) -> Boolean = { true },
-        private val confirmPage: (FlyCommand, (PageWitness) -> Unit) -> Unit = { cmd, cb ->
-            cb(PageWitness(if (cmd == FlyCommand.FLY_LEFT) PageProof.OPENED else PageProof.CLOSED))
-        },
-        private val sendDirect1885: (Boolean) -> Boolean = { false },
     ) {
         var now = 10_000L
         val sent = mutableListOf<FlyCommand>()
-        val direct1885 = mutableListOf<Boolean>()
         val warnings = mutableListOf<String>()
         val logs = mutableListOf<String>()
         val pictureFailed = mutableListOf<String>()
@@ -42,11 +37,6 @@ class ClusterFlyControllerTest {
             onMain = { it() },
             onGiveUp = { giveUpCount++ },
             onPictureFailed = { pictureFailed += it },
-            confirmPage = confirmPage,
-            sendDirect1885 = { open ->
-                direct1885 += open
-                sendDirect1885(open)
-            },
         )
 
         fun advanceBy(millis: Long) {
@@ -68,7 +58,6 @@ class ClusterFlyControllerTest {
         h.advanceBy(5_000L)
 
         assertTrue(h.sent.isEmpty())
-        assertTrue(h.direct1885.isEmpty())
         assertEquals(0, h.layerOpenedCount)
         assertEquals(FlyPhase.IDLE, h.controller.phase)
     }
@@ -87,7 +76,6 @@ class ClusterFlyControllerTest {
         h.advanceBy(200L)
         assertTrue(h.sent.isEmpty())
 
-        // First real frame arrives on Display 1 -> NAV_ON goes out immediately, FLY_LEFT 100ms later.
         h.controller.onMirrorReady()
         assertEquals(listOf(FlyCommand.NAV_ON), h.sent)
 
@@ -95,6 +83,44 @@ class ClusterFlyControllerTest {
         assertEquals(listOf(FlyCommand.NAV_ON, FlyCommand.FLY_LEFT), h.sent)
         assertEquals(FlyPhase.PUSHING, h.controller.phase)
         assertEquals(0, h.giveUpCount)
+    }
+
+    @Test
+    fun `NAV_ON failure aborts immediately without sending FLY_LEFT`() {
+        val h = Harness(sendResult = { cmd -> cmd != FlyCommand.NAV_ON })
+        h.controller.onCarPlayStarted()
+        h.controller.onGesture(Decision.FLY_LEFT)
+        h.controller.onMirrorReady()
+        h.advanceBy(ClusterFlySequencer.NAV_TO_FLY_DELAY_MILLIS)
+
+        assertEquals(FlyPhase.IDLE, h.controller.phase)
+        assertEquals(1, h.giveUpCount)
+        assertFalse(h.sent.contains(FlyCommand.FLY_LEFT))
+        assertEquals(listOf(FlyCommand.NAV_ON, FlyCommand.NAV_OFF), h.sent)
+        assertFalse(h.warnings.isEmpty())
+    }
+
+    @Test
+    fun `right swipe after slow first frame before FLY_LEFT aborts without spurious FLY_RIGHT`() {
+        val h = Harness()
+        h.controller.onCarPlayStarted()
+        h.controller.onGesture(Decision.FLY_LEFT)
+        h.controller.onMirrorStarted()
+
+        // First frame arrives late (1.2s after left swipe).
+        h.advanceBy(1_200L)
+        h.controller.onMirrorReady()
+        assertEquals(listOf(FlyCommand.NAV_ON), h.sent)
+
+        // User swipes right 300ms later, before FLY_LEFT fires at +1000ms.
+        h.advanceBy(300L)
+        h.controller.onGesture(Decision.FLY_RIGHT)
+        h.advanceBy(ClusterFlySequencer.NAV_TO_FLY_DELAY_MILLIS)
+
+        assertEquals(FlyPhase.IDLE, h.controller.phase)
+        assertFalse(h.sent.contains(FlyCommand.FLY_LEFT))
+        assertFalse(h.sent.contains(FlyCommand.FLY_RIGHT))
+        assertEquals(listOf(FlyCommand.NAV_ON, FlyCommand.NAV_OFF), h.sent)
     }
 
     @Test
@@ -130,12 +156,10 @@ class ClusterFlyControllerTest {
         h.advanceBy(ClusterFlySequencer.NAV_TO_FLY_DELAY_MILLIS)
         assertEquals(FlyPhase.PUSHING, h.controller.phase)
 
-        // Inside 1s MCU gap: ignored.
         h.advanceBy(500L)
         h.controller.onGesture(Decision.FLY_LEFT)
         assertEquals(listOf(FlyCommand.NAV_ON, FlyCommand.FLY_LEFT), h.sent)
 
-        // Past 1s MCU gap: re-sends FLY_LEFT directly.
         h.advanceBy(600L)
         h.controller.onGesture(Decision.FLY_LEFT)
         assertEquals(listOf(FlyCommand.NAV_ON, FlyCommand.FLY_LEFT, FlyCommand.FLY_LEFT), h.sent)
@@ -143,10 +167,34 @@ class ClusterFlyControllerTest {
     }
 
     @Test
-    fun `failed direct 1885 left aborts and tears down presentation`() {
+    fun `failed second left swipe while pushing leaves PUSHING cleanly`() {
+        var failNextLeft = false
         val h = Harness(
-            sendResult = { cmd -> cmd != FlyCommand.FLY_LEFT },
+            sendResult = { cmd ->
+                if (cmd == FlyCommand.FLY_LEFT && failNextLeft) false else true
+            },
         )
+        h.controller.onCarPlayStarted()
+        h.controller.onGesture(Decision.FLY_LEFT)
+        h.controller.onMirrorReady()
+        h.advanceBy(ClusterFlySequencer.NAV_TO_FLY_DELAY_MILLIS)
+        assertEquals(FlyPhase.PUSHING, h.controller.phase)
+
+        h.advanceBy(ClusterFlyGate.MIN_COMMAND_INTERVAL_MILLIS)
+        failNextLeft = true
+        h.controller.onGesture(Decision.FLY_LEFT)
+
+        assertEquals(FlyPhase.CLOSING, h.controller.phase)
+        assertEquals(1, h.giveUpCount)
+        assertFalse(h.warnings.isEmpty())
+
+        h.advanceBy(ClusterFlyGate.MIN_COMMAND_INTERVAL_MILLIS * 2)
+        assertEquals(FlyPhase.IDLE, h.controller.phase)
+    }
+
+    @Test
+    fun `failed direct 1885 left aborts and tears down presentation`() {
+        val h = Harness(sendResult = { cmd -> cmd != FlyCommand.FLY_LEFT })
         h.controller.onCarPlayStarted()
         h.controller.onGesture(Decision.FLY_LEFT)
         h.controller.onMirrorReady()
@@ -198,5 +246,76 @@ class ClusterFlyControllerTest {
             h.sent,
         )
         assertEquals(FlyPhase.IDLE, h.controller.phase)
+    }
+
+    @Test
+    fun `failed second left swipe while pushing does not delay immediate FLY_RIGHT`() {
+        var failNextLeft = false
+        val h = Harness(
+            sendResult = { cmd -> !(cmd == FlyCommand.FLY_LEFT && failNextLeft) },
+        )
+        h.controller.onCarPlayStarted()
+        h.controller.onGesture(Decision.FLY_LEFT)
+        h.controller.onMirrorReady()
+        h.advanceBy(ClusterFlySequencer.NAV_TO_FLY_DELAY_MILLIS)
+        assertEquals(FlyPhase.PUSHING, h.controller.phase)
+
+        h.advanceBy(ClusterFlyGate.MIN_COMMAND_INTERVAL_MILLIS)
+        failNextLeft = true
+        h.controller.onGesture(Decision.FLY_LEFT)
+
+        // Because the failed resend did not update lastCommandAt, FLY_RIGHT must fire immediately.
+        assertEquals(
+            listOf(FlyCommand.NAV_ON, FlyCommand.FLY_LEFT, FlyCommand.FLY_LEFT, FlyCommand.FLY_RIGHT),
+            h.sent,
+        )
+        assertEquals(FlyPhase.CLOSING, h.controller.phase)
+    }
+
+    @Test
+    fun `second left swipe while pushing is blocked by safety gate`() {
+        val h = Harness()
+        h.controller.onCarPlayStarted()
+        h.controller.onGesture(Decision.FLY_LEFT)
+        h.controller.onMirrorReady()
+        h.advanceBy(ClusterFlySequencer.NAV_TO_FLY_DELAY_MILLIS)
+        h.advanceBy(ClusterFlyGate.MIN_COMMAND_INTERVAL_MILLIS)
+
+        h.controller.onRadar(true)
+        assertEquals(FlyPhase.CLOSING, h.controller.phase)
+
+        val countBefore = h.sent.size
+        h.controller.onGesture(Decision.FLY_LEFT)
+        assertEquals(countBefore, h.sent.size)
+    }
+
+    @Test
+    fun `NAV_ON failure dispatches warning and giveUp via onMain`() {
+        val mainActions = mutableListOf<() -> Unit>()
+        var warningCount = 0
+        var giveUpCount = 0
+        var now = 10_000L
+        val controller = ClusterFlyController(
+            commands = { cmd -> cmd != FlyCommand.NAV_ON },
+            showWarning = { warningCount++ },
+            clock = { now },
+            postDelayed = { _, _ -> },
+            onMain = { action -> mainActions += action },
+            onGiveUp = { giveUpCount++ },
+            executeCommand = { action -> action() },
+        )
+        controller.onCarPlayStarted()
+        controller.onGesture(Decision.FLY_LEFT)
+        controller.onMirrorReady()
+
+        // Before draining mainActions, no UI callbacks may have executed directly on executeCommand.
+        assertEquals(0, warningCount)
+        assertEquals(0, giveUpCount)
+        assertTrue(mainActions.isNotEmpty())
+
+        mainActions.forEach { it() }
+        assertEquals(1, warningCount)
+        assertEquals(1, giveUpCount)
+        assertEquals(FlyPhase.IDLE, controller.phase)
     }
 }

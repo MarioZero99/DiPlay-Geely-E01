@@ -21,17 +21,13 @@ data class FlyStep(
 )
 
 /**
- * Turns a gesture into the minimal OEM commands verified from `amap_cluster_20261126.log` and
- * decompiled `Extraservice`:
+ * Turns a gesture into the Xingrui E01 MCU cluster command sequence:
  *
- * - Opening sets Extra's `isNavigation` flag via `AutoNaviReceiver` (`EXTRA_STATE = 10`, which
- *   arms `ThreeFingerReceiver` without sending `1900`), then after a short broadcast-delivery gap
- *   asks `ThreeFingerReceiver` to write `1885 [74, 1]`.
- * - Closing asks `ThreeFingerReceiver` to write `1885 [74, 2]` first while `isNavigation` is still
- *   true, then clears `isNavigation` (`EXTRA_STATE = 12`) after [MCU_GAP_MILLIS].
- *
- * Neither `1900`, `1887`, nor synthetic `1899` TBT frames are sent — OEM Amap's full-screen HDMI
- * cluster switch only needs live Display 1 video + `1885 [74, 1]`.
+ * - Opening runs `NAV_ON` (opcode `1899 [15, 0]` / `[6, 1]` + `1900 [1, 1]` + `1899` bootstrap TBT
+ *   frames + `AlbumShowBroadcast(isShow=false)`), then waits [NAV_TO_FLY_DELAY_MILLIS] before
+ *   sending `FLY_LEFT` (`1885 [74, 1]`).
+ * - Closing sends `FLY_RIGHT` (`1885 [74, 2]`) first, then `NAV_OFF` (`1899` reset + `[6, 0]` +
+ *   `1900 [1, 0]` + `AlbumShowBroadcast(isShow=true)`) after [MCU_GAP_MILLIS].
  */
 object ClusterFlySequencer {
 
@@ -61,31 +57,7 @@ object ClusterFlySequencer {
             )
         }
 
-    // The broadcasts themselves. Names are the factory's.
-
-    const val PACKAGE_EXTRASERVICE = "com.neusoft.extraservice"
-
-    /** Sets `isNavigation` in `Extraservice` on `KEY_TYPE=10019`. */
-    const val RECEIVER_NAV_STATE = "com.neusoft.extraservice.receiver.AutoNaviReceiver"
-
-    /** Sends opcode 1885 `[74, 1/2]` when `isNavigation` is true. */
-    const val RECEIVER_THREE_FINGER = "com.neusoft.extraservice.receiver.ThreeFingerReceiver"
-
-    const val ACTION_NAV_STATE = "AUTONAVI_STANDARD_BROADCAST_SEND"
-    const val EXTRA_KEY_TYPE = "KEY_TYPE"
-    const val KEY_TYPE_NAV_STATE = 10019
-    const val EXTRA_STATE = "EXTRA_STATE"
-
-    /** Sets `isNavigation=true` in `AutoNaviReceiver` without triggering `1900 [1, 1]`. */
-    const val STATE_NAV_ON = 10
-
-    /** Clears `isNavigation=false` in `AutoNaviReceiver` without triggering `1900 [1, 0]`. */
-    const val STATE_NAV_OFF = 12
-
-    const val ACTION_THREE_FINGER = "com.neusoft.alfus.three_finger"
-    const val EXTRA_DIRECTION = "direction"
-    const val DIRECTION_LEFT = "left"
-    const val DIRECTION_RIGHT = "right"
+    // Factory package and broadcast names used for Display 1 album-layer control.
 
     /** IPKServer `AlbumService` Display 1 cover overlay (`type=2026`). */
     const val PACKAGE_IPKSERVER = "com.neusoft.shockwave.instrumentserver"

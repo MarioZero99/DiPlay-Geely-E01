@@ -558,4 +558,5 @@
     <string name="cluster_crop_open_in_carplay">Adjust Live in CarPlay</string>
     <string name="cluster_crop_armed_hint">Overlay armed. Open CarPlay to adjust live.</string>
     <string name="cluster_crop_overlay_status">Mirror %1$s · Horizontal %2$d%% · Vertical %3$d%%</string>
+    <string name="cluster_crop_badge">Cluster %1$s</string>
 </resources>

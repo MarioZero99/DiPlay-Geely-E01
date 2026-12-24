@@ -195,13 +195,17 @@ class CarPlayHostActivity : ComponentActivity() {
     private var flyChain: FlyChain? = null
     /** True between the start of a teardown and the moment the cluster surface is gone. */
     private var flyClosing = false
+    /** Deferred Display 1 surface start if a new left swipe arrives during an ongoing teardown. */
+    private var flyPendingClusterOpen: (() -> Unit)? = null
     /** True while we have hidden IPKServer's Display 1 AlbumService overlay (`type=2026`). */
-    private var flyAlbumHidden = false
+    private val flyAlbumHidden = java.util.concurrent.atomic.AtomicBoolean(false)
     /** Reflection-based reader for Xingrui ECarX AdaptAPI climate and PM2.5 readings. */
     private var climateSource: XingruiClimateSource? = null
     @Volatile private var latestClimate: XingruiClimateSnapshot? = null
     /** True between NAV_ON and NAV_OFF while the cluster accepts opcode 1899 TBT updates. */
     @Volatile private var flyNavActive = false
+    /** Incremented on every NAV_ON/NAV_OFF reset so queued TBT tasks cannot race cleanup. */
+    @Volatile private var flyNavEpoch = 0L
     private val flyTbtLock = Any()
     private var lastTbtGuidance: CarPlayRouteGuidance? = null
     private var lastTbtFrames: List<ByteArray>? = null
@@ -908,13 +912,43 @@ class CarPlayHostActivity : ComponentActivity() {
         adapterPage = null
         runCatching { unregisterReceiver(flySafetyReceiver) }
         mainHandler.removeCallbacks(hideFlyWarning)
+        val phaseBeforeDestroy = clusterFly?.phase
+        val shouldSendFlyRight = phaseBeforeDestroy == com.shilapi.xcertplay.instrument.fly.FlyPhase.PUSHING ||
+            phaseBeforeDestroy == com.shilapi.xcertplay.instrument.fly.FlyPhase.WAITING_FOR_VIDEO ||
+            phaseBeforeDestroy == com.shilapi.xcertplay.instrument.fly.FlyPhase.CLOSING
+        val shouldSendNavOff = shouldSendFlyRight || flyNavActive
         // The window goes down while the fly thread is still alive; the controller is closed next.
         dismissClusterFly()
         clusterFly?.close()
         clusterFly = null
         climateSource?.close()
         climateSource = null
-        flyTbtExecutor.shutdownNow()
+        if (shouldSendNavOff) {
+            try {
+                flyTbtExecutor.execute {
+                    if (shouldSendFlyRight) {
+                        val rightOk = ClusterFlyMcu.send1885(false)
+                        DiagLog.i(ClusterFlyLog.TAG, ClusterFlyLog.mcu1885(false, rightOk))
+                    }
+                    val result = ClusterFlyMcu.sendNavCleanupDetailed()
+                    DiagLog.i(ClusterFlyLog.TAG, ClusterFlyLog.mcu1899(false, result.ok1899))
+                    DiagLog.i(ClusterFlyLog.TAG, ClusterFlyLog.mcu1900(false, result.ok1900))
+                }
+            } catch (_: RejectedExecutionException) {
+                // Already shutting down.
+            }
+            flyTbtExecutor.shutdown()
+            try {
+                if (!flyTbtExecutor.awaitTermination(800L, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                    flyTbtExecutor.shutdownNow()
+                }
+            } catch (_: InterruptedException) {
+                flyTbtExecutor.shutdownNow()
+                Thread.currentThread().interrupt()
+            }
+        } else {
+            flyTbtExecutor.shutdownNow()
+        }
         mainHandler.removeCallbacks(applyDisplaySize)
         mainHandler.removeCallbacks(expireOldLogLines)
         mainHandler.removeCallbacks(refreshUsbList)
@@ -2619,21 +2653,12 @@ class CarPlayHostActivity : ComponentActivity() {
             onMain = { action -> runOnUiThread(action) },
             onGiveUp = { dismissClusterFly() },
             onPictureFailed = { at -> reportPictureFailed(at) },
-            confirmPage = { command, report ->
-                val open = command == FlyCommand.FLY_LEFT
-                // Prefer the snapshot captured before sendBroadcast; ExtraService runs in another
-                // process and often logs before a post-broadcast snapshot completes.
-                val before = pendingFlyTraceBefore ?: FlyTrace.snapshot()
-                pendingFlyTraceBefore = null
-                FlyTrace.capture(if (open) "left" else "right", before) { witness ->
-                    runOnUiThread { report(witness) }
+            executeCommand = { action ->
+                try {
+                    flyTbtExecutor.execute(action)
+                } catch (_: java.util.concurrent.RejectedExecutionException) {
+                    // Activity shutting down.
                 }
-            },
-            sendDirect1885 = { open ->
-                val ok = ClusterFlyMcu.send1885(open)
-                DiagLog.i(ClusterFlyLog.TAG, ClusterFlyLog.mcu1885(open, ok))
-                FlyTrace.captureProtocol(if (open) "direct-left-500" else "direct-right-500", 500L)
-                ok
             },
         ).also { clusterFly = it }
 
@@ -2671,104 +2696,143 @@ class CarPlayHostActivity : ComponentActivity() {
         }
         chain.display = chosen.id.toString()
         val display = manager.displays.first { it.displayId == chosen.id }
-        val presentation = FlyClusterPresentation(this, display) { cluster ->
+        val onClusterSurface: (Surface?) -> Unit = onClusterSurface@{ cluster ->
             if (cluster == null) {
+                flyPendingClusterOpen = null
                 if (!flyClosing) {
                     chain.surface = FlyChainLog.FALSE
                     DiagLog.i(ClusterFlyLog.TAG, "fly.display surface lost")
                     emitPicture(chain, FlyChainLog.FAIL, "surface")
                     clusterFly?.onMirrorFailed()
                 }
-                return@FlyClusterPresentation
+                return@onClusterSurface
             }
-            if (flyClosing) return@FlyClusterPresentation
-            chain.surface = FlyChainLog.TRUE
-            DiagLog.i(ClusterFlyLog.TAG, "fly.display surface ready")
-            val center = currentSurface
-            if (center == null || !center.isValid) {
-                clusterFly?.onMirrorFailed()
-                return@FlyClusterPresentation
-            }
-            clusterFly?.onMirrorStarted()
-            val crop = AirPlayPersistence.loadClusterCrop(this)
-            val mirror = FlyTextureMirror(clusterCrop = crop) { line ->
-                DiagLog.i(ClusterFlyLog.TAG, line)
-            }
-            com.shilapi.xcertplay.instrument.fly.FlyLiveCrop.attach(mirror)
-            val handoff = FlyOutputHandoff(
-                replaceOutput = { surface, applied ->
-                    val media = sink
-                    if (media == null) {
-                        applied(false)
-                        return@FlyOutputHandoff
+            if (flyClosing) {
+                // Previous abort/teardown is still finishing; start once finish() clears flyClosing.
+                flyPendingClusterOpen = {
+                    if (cluster.isValid && flyClusterPresentation != null) {
+                        startClusterMirror(cluster, chain)
+                    } else {
+                        clusterFly?.onMirrorFailed()
                     }
-                    media.replaceOutputSurface(SCREEN_TYPE_MAIN, surface) { ok ->
-                        runOnUiThread { applied(ok) }
-                    }
-                },
-                openMirror = { centerSurface, clusterSurface, onTexture, onBroken ->
-                    mirror.open(
-                        centerSurface,
-                        clusterSurface,
-                        onTexture = { texture ->
-                            runOnUiThread {
-                                chain.mirror = FlyChainLog.TRUE
-                                onTexture(texture)
-                            }
-                        },
-                        onFrame = {
-                            runOnUiThread {
-                                chain.frame = FlyChainLog.TRUE
-                                emitPicture(chain, FlyChainLog.FRAME, null)
-                                clusterFly?.onMirrorReady()
-                            }
-                        },
-                        onBroken = {
-                            runOnUiThread {
-                                chain.mirror = FlyChainLog.FALSE
-                                emitPicture(chain, FlyChainLog.FAIL, "mirror")
-                                onBroken()
-                            }
-                        },
-                    )
-                },
-                closeMirror = { mirror.close() },
-                onStep = { step, ok ->
-                    val value = if (ok) FlyChainLog.TRUE else FlyChainLog.FALSE
-                    if (step == "detach") chain.detach = value else chain.attach = value
-                    DiagLog.i(ClusterFlyLog.TAG, "fly.display $step $value")
-                    if (!ok) emitPicture(chain, FlyChainLog.FAIL, step)
-                },
-            )
-            flyHandoff = handoff
-            flyMirror = mirror
-            handoff.begin(
-                center,
-                cluster,
-                onReady = { requestKeyFrame("cluster fly") },
-                onFailed = { clusterFly?.onMirrorFailed() },
-            )
-        }
-        // The system dismisses a presentation when its display goes away. Clear the field so the
-        // next left swipe attaches a fresh window instead of finding this dead one.
-        presentation.setOnDismissListener {
-            if (flyClusterPresentation === presentation) {
-                flyClusterPresentation = null
-                clusterFly?.onClusterDisplayLost()
+                }
+                return@onClusterSurface
             }
+            startClusterMirror(cluster, chain)
         }
-        try {
-            presentation.show()
-        } catch (error: RuntimeException) {
-            chain.show = FlyChainLog.FALSE
-            DiagLog.i(ClusterFlyLog.TAG, "fly.display show failed ${error.javaClass.simpleName}")
-            emitPicture(chain, FlyChainLog.FAIL, "show")
+        val presentation = showClusterPresentation(display, chain, onClusterSurface) ?: return
+        flyClusterPresentation = presentation
+    }
+
+    private fun startClusterMirror(cluster: Surface, chain: FlyChain) {
+        chain.surface = FlyChainLog.TRUE
+        DiagLog.i(ClusterFlyLog.TAG, "fly.display surface ready")
+        val center = currentSurface
+        if (center == null || !center.isValid) {
             clusterFly?.onMirrorFailed()
             return
         }
-        chain.show = FlyChainLog.TRUE
-        DiagLog.i(ClusterFlyLog.TAG, "fly.display show ok type=${presentation.appliedWindowType}")
-        flyClusterPresentation = presentation
+        clusterFly?.onMirrorStarted()
+        val crop = AirPlayPersistence.loadClusterCrop(this)
+        val mirror = FlyTextureMirror(clusterCrop = crop) { line ->
+            DiagLog.i(ClusterFlyLog.TAG, line)
+        }
+        com.shilapi.xcertplay.instrument.fly.FlyLiveCrop.attach(mirror)
+        val handoff = FlyOutputHandoff(
+            replaceOutput = { surface, applied ->
+                val media = sink
+                if (media == null) {
+                    applied(false)
+                    return@FlyOutputHandoff
+                }
+                media.replaceOutputSurface(SCREEN_TYPE_MAIN, surface) { ok ->
+                    runOnUiThread { applied(ok) }
+                }
+            },
+            openMirror = { centerSurface, clusterSurface, onTexture, onBroken ->
+                mirror.open(
+                    centerSurface,
+                    clusterSurface,
+                    onTexture = { texture ->
+                        runOnUiThread {
+                            chain.mirror = FlyChainLog.TRUE
+                            onTexture(texture)
+                        }
+                    },
+                    onFrame = {
+                        runOnUiThread {
+                            chain.frame = FlyChainLog.TRUE
+                            emitPicture(chain, FlyChainLog.FRAME, null)
+                            clusterFly?.onMirrorReady()
+                        }
+                    },
+                    onBroken = {
+                        runOnUiThread {
+                            chain.mirror = FlyChainLog.FALSE
+                            emitPicture(chain, FlyChainLog.FAIL, "mirror")
+                            onBroken()
+                        }
+                    },
+                )
+            },
+            closeMirror = { mirror.close() },
+            onStep = { step, ok ->
+                val value = if (ok) FlyChainLog.TRUE else FlyChainLog.FALSE
+                if (step == "detach") chain.detach = value else chain.attach = value
+                DiagLog.i(ClusterFlyLog.TAG, "fly.display $step $value")
+                if (!ok) emitPicture(chain, FlyChainLog.FAIL, step)
+            },
+        )
+        flyHandoff = handoff
+        flyMirror = mirror
+        handoff.begin(
+            center,
+            cluster,
+            onReady = { requestKeyFrame("cluster fly") },
+            onFailed = { clusterFly?.onMirrorFailed() },
+        )
+    }
+
+    /**
+     * Shows the Display 1 presentation with `TYPE_PHONE` first (matching OEM Navi.apk), and
+     * retries once with the default Presentation window type if `show()` throws (e.g. missing
+     * `SYSTEM_ALERT_WINDOW` permission raising `BadTokenException`).
+     */
+    private fun showClusterPresentation(
+        display: Display,
+        chain: FlyChain,
+        onClusterSurface: (Surface?) -> Unit,
+    ): FlyClusterPresentation? {
+        for (useOverlay in listOf(true, false)) {
+            val candidate = FlyClusterPresentation(this, display, useOverlay, onClusterSurface)
+            candidate.setOnDismissListener {
+                if (flyClusterPresentation === candidate) {
+                    flyClusterPresentation = null
+                    clusterFly?.onClusterDisplayLost()
+                }
+            }
+            try {
+                candidate.show()
+                chain.show = FlyChainLog.TRUE
+                DiagLog.i(
+                    ClusterFlyLog.TAG,
+                    "fly.display show ok type=${candidate.appliedWindowType} overlay=$useOverlay",
+                )
+                return candidate
+            } catch (error: RuntimeException) {
+                DiagLog.i(
+                    ClusterFlyLog.TAG,
+                    "fly.display show failed overlay=$useOverlay ${error.javaClass.simpleName}",
+                )
+                if (!useOverlay) {
+                    chain.show = FlyChainLog.FALSE
+                    emitPicture(chain, FlyChainLog.FAIL, "show")
+                    clusterFly?.onMirrorFailed()
+                    return null
+                }
+            }
+        }
+        return null
     }
 
     /** One summary line per attempt; the first failure (or the first frame) is the only one. */
@@ -2789,7 +2853,13 @@ class CarPlayHostActivity : ComponentActivity() {
     private fun dismissClusterFly() {
         resetClusterTbtState()
         restoreClusterAlbumIfHidden()
-        if (flyClosing) return
+        if (flyClosing) {
+            flyPendingClusterOpen = null
+            val pendingPresentation = flyClusterPresentation
+            flyClusterPresentation = null
+            pendingPresentation?.dismiss()
+            return
+        }
         flyClosing = true
         val presentation = flyClusterPresentation
         // Cleared first: dismissing the window must not come back as a lost display.
@@ -2812,6 +2882,12 @@ class CarPlayHostActivity : ComponentActivity() {
                 flyMirror?.close()
                 flyMirror = null
                 flyClosing = false
+                val pendingOpen = flyPendingClusterOpen
+                flyPendingClusterOpen = null
+                if (pendingOpen != null) {
+                    pendingOpen()
+                    return@runOnUiThread
+                }
                 val pending = flyPendingCenter
                 flyPendingCenter = null
                 if (pending != null && pending.isValid) {
@@ -2827,7 +2903,8 @@ class CarPlayHostActivity : ComponentActivity() {
     }
 
     private fun setClusterAlbumVisible(shown: Boolean) {
-        flyAlbumHidden = !shown
+        val hide = !shown
+        if (!flyAlbumHidden.compareAndSet(!hide, hide)) return
         sendBroadcast(
             Intent(ClusterFlySequencer.ACTION_ALBUM_SHOW)
                 .setPackage(ClusterFlySequencer.PACKAGE_IPKSERVER)
@@ -2837,11 +2914,11 @@ class CarPlayHostActivity : ComponentActivity() {
     }
 
     private fun restoreClusterAlbumIfHidden() {
-        if (!flyAlbumHidden) return
         setClusterAlbumVisible(true)
     }
 
     private fun resetClusterTbtState() {
+        flyNavEpoch++
         flyNavActive = false
         synchronized(flyTbtLock) {
             lastTbtGuidance = null
@@ -2852,6 +2929,7 @@ class CarPlayHostActivity : ComponentActivity() {
 
     private fun onClusterRouteGuidance(guidance: CarPlayRouteGuidance) {
         if (!flyNavActive) return
+        val epoch = flyNavEpoch
         val now = System.currentTimeMillis()
         var shouldLog = false
         val framesToSend = synchronized(flyTbtLock) {
@@ -2873,6 +2951,8 @@ class CarPlayHostActivity : ComponentActivity() {
         }
         try {
             flyTbtExecutor.execute {
+                // Guard against NAV_OFF having run while this frame sat in the executor queue.
+                if (epoch != flyNavEpoch || !flyNavActive) return@execute
                 val ok = ClusterFlyMcu.send1899Frames(framesToSend)
                 if (!ok) {
                     DiagLog.w(ClusterFlyLog.TAG, "fly.tbt 1899 send failed frames=${framesToSend.size}")
@@ -2901,10 +2981,11 @@ class CarPlayHostActivity : ComponentActivity() {
      */
     private fun sendFlyCommand(command: FlyCommand): Boolean = when (command) {
         FlyCommand.NAV_ON -> {
-            val ok = ClusterFlyMcu.sendNavInit()
-            DiagLog.i(ClusterFlyLog.TAG, ClusterFlyLog.mcu1899(true, ok))
-            DiagLog.i(ClusterFlyLog.TAG, ClusterFlyLog.mcu1900(true, ok))
-            if (ok) {
+            val result = ClusterFlyMcu.sendNavInitDetailed()
+            DiagLog.i(ClusterFlyLog.TAG, ClusterFlyLog.mcu1899(true, result.ok1899))
+            DiagLog.i(ClusterFlyLog.TAG, ClusterFlyLog.mcu1900(true, result.ok1900))
+            if (result.allOk) {
+                flyNavEpoch++
                 flyNavActive = true
                 synchronized(flyTbtLock) {
                     lastTbtGuidance = null
@@ -2918,17 +2999,17 @@ class CarPlayHostActivity : ComponentActivity() {
                 }
             }
             FlyTrace.captureProtocol("nav-on-300", 300L)
-            ok
+            result.allOk
         }
 
         FlyCommand.NAV_OFF -> {
             resetClusterTbtState()
-            val ok = ClusterFlyMcu.sendNavCleanup()
-            DiagLog.i(ClusterFlyLog.TAG, ClusterFlyLog.mcu1899(false, ok))
-            DiagLog.i(ClusterFlyLog.TAG, ClusterFlyLog.mcu1900(false, ok))
+            val result = ClusterFlyMcu.sendNavCleanupDetailed()
+            DiagLog.i(ClusterFlyLog.TAG, ClusterFlyLog.mcu1899(false, result.ok1899))
+            DiagLog.i(ClusterFlyLog.TAG, ClusterFlyLog.mcu1900(false, result.ok1900))
             restoreClusterAlbumIfHidden()
             FlyTrace.captureProtocol("nav-off-300", 300L)
-            ok
+            result.allOk
         }
 
         FlyCommand.FLY_LEFT, FlyCommand.FLY_RIGHT -> {

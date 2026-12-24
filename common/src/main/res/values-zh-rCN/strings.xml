@@ -556,4 +556,5 @@
     <string name="cluster_crop_open_in_carplay">在 CarPlay 中实时微调</string>
     <string name="cluster_crop_armed_hint">已启用微调浮窗，进入 CarPlay 后自动显示。</string>
     <string name="cluster_crop_overlay_status">镜像 %1$s · 水平 %2$d%% · 垂直 %3$d%%</string>
+    <string name="cluster_crop_badge">仪表镜像 %1$s</string>
 </resources>

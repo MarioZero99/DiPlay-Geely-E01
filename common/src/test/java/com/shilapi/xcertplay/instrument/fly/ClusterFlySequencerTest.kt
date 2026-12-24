@@ -48,9 +48,10 @@ class ClusterFlySequencerTest {
     }
 
     @Test
-    fun `nav state uses 10 and 12 to avoid triggering 1900`() {
-        assertEquals(10, ClusterFlySequencer.STATE_NAV_ON)
-        assertEquals(12, ClusterFlySequencer.STATE_NAV_OFF)
+    fun `album broadcast constants match IPKServer`() {
+        assertEquals("com.neusoft.shockwave.instrumentserver", ClusterFlySequencer.PACKAGE_IPKSERVER)
+        assertEquals("com.neusoft.shockwave.audio.AlbumShowBroadcast", ClusterFlySequencer.ACTION_ALBUM_SHOW)
+        assertEquals("isShow", ClusterFlySequencer.EXTRA_ALBUM_IS_SHOW)
     }
 
     @Test
