@@ -54,23 +54,38 @@ object ClusterFlyMcu {
     fun payload1899(active: Boolean): ByteArray = byteArrayOf(6, if (active) 1 else 0)
 
     /**
-     * TBT guidance frames sent by IPKServer on opcode 1899 right after NavigationStatus, so the
-     * cluster MCU sees the exact same active-navigation state as Amap.
+     * TBT guidance frames sent by IPKServer on opcode 1899.
+     *
+     * - Active bootstrap: vehicle marker `{7, 1}`, zeroed distances/ETA, and UTF-16LE source label
+     *   `"DiPlay"` (`{13, 6}`, `{14, 12, 0x11, ...}`) matching `IPKServer`'s `CAN_SetInfo.e()`.
+     * - Inactive cleanup: zeroed guidance fields, finish flag `{15, 1}`, and UTF-16LE space
+     *   `{13, 1}`, `{14, 2, 0x11, 0x20, 0x00}` (5 bytes).
      */
     fun guideFrames1899(active: Boolean): List<ByteArray> = if (active) {
         listOf(
-            byteArrayOf(7, 3),
+            byteArrayOf(7, 1),
             byteArrayOf(8, 0),
             byteArrayOf(9, 0, 0),
             byteArrayOf(10, 1),
             byteArrayOf(11, 0, 0),
-            byteArrayOf(12, 0, 1),
-            byteArrayOf(15, 0),
+            byteArrayOf(12, 0, 0),
+            byteArrayOf(13, 6),
+            byteArrayOf(
+                14, 12, 0x11,
+                0x44, 0x00, 0x69, 0x00, 0x50, 0x00, 0x6c, 0x00, 0x61, 0x00, 0x79, 0x00,
+            ),
         )
     } else {
         listOf(
             byteArrayOf(7, 0),
-            byteArrayOf(15, 0),
+            byteArrayOf(8, 0),
+            byteArrayOf(9, 0, 0),
+            byteArrayOf(10, 1),
+            byteArrayOf(11, 0, 0),
+            byteArrayOf(12, 0, 0),
+            byteArrayOf(15, 1),
+            byteArrayOf(13, 1),
+            byteArrayOf(14, 2, 0x11, 0x20, 0x00),
         )
     }
 
@@ -91,10 +106,59 @@ object ClusterFlyMcu {
         return guideFrames1899(active).all { frame -> send(OPCODE_1899, frame, resolved) }
     }
 
+    /** Sends arbitrary opcode 1899 TBT sub-command frames while reusing one RpcService binder lookup. */
+    fun send1899Frames(frames: List<ByteArray>, binder: IBinder? = lookup()): Boolean {
+        if (frames.isEmpty()) return true
+        val resolved = binder ?: return false
+        var ok = true
+        for (frame in frames) {
+            ok = send(OPCODE_1899, frame, resolved) && ok
+        }
+        return ok
+    }
+
     /** Sends NavigationStatus and TBT guidance frames while reusing one RpcService binder lookup. */
     fun send1899Batch(active: Boolean, binder: IBinder? = lookup()): Boolean {
         val resolved = binder ?: return false
         return send1899(active, resolved) && send1899Guide(active, resolved)
+    }
+
+    /**
+     * Full E01 cold-start navigation init verified against Xingrui `IPKServer`/`Extraservice` and
+     * `06Link`: `1899 [15, 0]` -> `1899 [6, 1]` -> `1900 [1, 1]` -> `1899` bootstrap TBT frames.
+     *
+     * Pass `includeTbtBox = false` to test whether the MCU keeps Display 1 open via `1900 [1, 1]`
+     * and `1885 [74, 1]` without bringing up the native top-center `1899` TBT overlay.
+     */
+    fun sendNavInit(includeTbtBox: Boolean = true, binder: IBinder? = lookup()): Boolean {
+        val resolved = binder ?: return false
+        var ok = true
+        if (includeTbtBox) {
+            ok = send(OPCODE_1899, byteArrayOf(15, 0), resolved)
+            ok = send1899(true, resolved) && ok
+        }
+        ok = send1900(true, resolved) && ok
+        if (includeTbtBox) {
+            for (frame in guideFrames1899(true)) {
+                ok = send(OPCODE_1899, frame, resolved) && ok
+            }
+        }
+        return ok
+    }
+
+    /**
+     * Full E01 navigation teardown: `1899` reset frames (with `[15, 1]` finish flag and 5-byte
+     * UTF-16LE space) -> `1899 [6, 0]` -> `1900 [1, 0]`.
+     */
+    fun sendNavCleanup(binder: IBinder? = lookup()): Boolean {
+        val resolved = binder ?: return false
+        var ok = true
+        for (frame in guideFrames1899(false)) {
+            ok = send(OPCODE_1899, frame, resolved) && ok
+        }
+        ok = send1899(false, resolved) && ok
+        ok = send1900(false, resolved) && ok
+        return ok
     }
 
     private fun send(opcode: Int, payload: ByteArray, binder: IBinder?): Boolean {

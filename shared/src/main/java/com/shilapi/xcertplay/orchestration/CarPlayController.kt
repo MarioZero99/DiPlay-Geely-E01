@@ -408,6 +408,7 @@ class CarPlayController(
     @Volatile private var csm: Iap2Session? = null
     @Volatile private var activeSession: AirPlaySession? = null
     private val playbackStatus = com.shilapi.xcertplay.media.CarPlayPlaybackStatus()
+    private val routeGuidanceState = com.shilapi.xcertplay.navigation.CarPlayRouteGuidanceState()
 
     private class PendingTouch(
         val session: AirPlaySession,
@@ -446,6 +447,12 @@ class CarPlayController(
 
     val currentNowPlaying: com.shilapi.xcertplay.media.CarPlayNowPlaying
         get() = synchronized(playbackStatus) { playbackStatus.nowPlaying }
+
+    /** Told when iAP2 RouteGuidance (`0x5201` / `0x5202`) updates change; may run on any thread. */
+    @Volatile var routeGuidanceListener: ((com.shilapi.xcertplay.navigation.CarPlayRouteGuidance) -> Unit)? = null
+
+    val currentRouteGuidance: com.shilapi.xcertplay.navigation.CarPlayRouteGuidance
+        get() = synchronized(routeGuidanceState) { routeGuidanceState.current }
 
     /** Told when an iAP2 Now Playing artwork transfer completes; may run on the link worker. */
     @Volatile var artworkListener: ((Int, ByteArray) -> Unit)? = null
@@ -552,6 +559,7 @@ class CarPlayController(
             // by the clear, and a drag without its DOWN is ignored by the phone — the gesture dies.
             touchDispatch.clear()
             synchronized(playbackStatus) { playbackStatus.startSession() }
+            synchronized(routeGuidanceState) { routeGuidanceState.startSession() }
             activeSession = session
             debugLog(
                 "AirPlay session active controller=${session.controllerId ?: "unknown"} " +
@@ -570,8 +578,12 @@ class CarPlayController(
                 val (playingResult, clearedMetadata) = synchronized(playbackStatus) {
                     playbackStatus.endSession()
                 }
+                val clearedGuidance = synchronized(routeGuidanceState) {
+                    routeGuidanceState.endSession()
+                }
                 playingResult?.let { playbackListener?.invoke(it) }
                 clearedMetadata?.let { nowPlayingListener?.invoke(it) }
+                clearedGuidance?.let { routeGuidanceListener?.invoke(it) }
                 // Inside the identity check: a late end for a session this controller no longer
                 // holds is not this session ending, and must not latch the wheel back to the car.
                 uiListener?.onSessionLiveChanged(false)
@@ -777,9 +789,14 @@ class CarPlayController(
         val (playingResult, clearedMetadata) = synchronized(playbackStatus) {
             playbackStatus.endSession()
         }
+        val clearedGuidance = synchronized(routeGuidanceState) {
+            routeGuidanceState.endSession()
+        }
         playingResult?.let { playbackListener?.invoke(it) }
         clearedMetadata?.let { nowPlayingListener?.invoke(it) }
+        clearedGuidance?.let { routeGuidanceListener?.invoke(it) }
         nowPlayingListener = null
+        routeGuidanceListener = null
         artworkListener = null
         touchExecutor.shutdownNow()
         tunnelExecutor.shutdownNow()
@@ -851,6 +868,20 @@ class CarPlayController(
                 }
             } catch (e: Throwable) {
                 DiagLog.w("DiPlay-CarPlayController", "NowPlayingUpdate error ignored: ${e.message}")
+            }
+        } else if (com.shilapi.xcertplay.navigation.CarPlayRouteGuidanceState.isRouteGuidanceMessage(frame.messageId)) {
+            try {
+                val update = synchronized(routeGuidanceState) {
+                    if (!routeGuidanceState.sessionActive) null
+                    else routeGuidanceState.accept(frame)
+                }
+                update?.let { guidance ->
+                    if (activeSession != null && !closed) {
+                        routeGuidanceListener?.invoke(guidance)
+                    }
+                }
+            } catch (e: Throwable) {
+                DiagLog.w("DiPlay-CarPlayController", "RouteGuidance error ignored: ${e.message}")
             }
         }
     }

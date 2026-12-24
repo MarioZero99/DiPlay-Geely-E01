@@ -1,6 +1,6 @@
 package com.shilapi.xcertplay.instrument.fly
 
-/** The five states of the layer. Only [PUSHING] has a picture going to the cluster. */
+/** The five states of the layer. Only [PUSHING] has the cluster switched to the HDMI layer. */
 enum class FlyPhase { IDLE, ARMING, WAITING_FOR_VIDEO, PUSHING, CLOSING }
 
 /** Everything one event produced: the new phase, whether a picture should be flowing, what to say. */
@@ -16,10 +16,10 @@ data class FlyEffect(
  *
  * Two rules the factory forces:
  *
- *  - the picture is not pushed until the cluster's display is up and the decoder has started;
+ *  - Display 1 must be rendering frames before `1885 [74, 1]` asks the cluster to switch to HDMI;
  *  - once the layer is up it must come down even if the first attempt was too early or a radar
- *    warning interrupted it. A close that cannot go out now is owed and sent when it can, because
- *    the cluster otherwise stays on a frozen map with the navigation card still lit.
+ *    warning interrupted it. A close that cannot go out now is owed and sent when it can, so the
+ *    cluster is never left on a frozen/blank HDMI layer.
  */
 class ClusterFlySession(
     /** Where the lines go. The controller passes `DiagLog`; tests pass a list. */
@@ -29,7 +29,7 @@ class ClusterFlySession(
     private var phase = FlyPhase.IDLE
     private var loggedPhase = FlyPhase.IDLE
 
-    /** When the `FLY_LEFT` / `FLY_RIGHT` step is due; the wait for a video only starts after it. */
+    /** When the `FLY_LEFT` step is due; the wait for confirmation starts after it. */
     private var flyStepAt = NO_TIME
 
     /** When the last close command is due, after which the layer is back to idle. */
@@ -45,7 +45,7 @@ class ClusterFlySession(
     val currentPhase: FlyPhase
         get() = phase
 
-    fun onLeft(nowMillis: Long, conditions: FlyConditions, preArmed: Boolean = false): FlyEffect {
+    fun onLeft(nowMillis: Long, conditions: FlyConditions): FlyEffect {
         advance(nowMillis)
         lastConditions = conditions
         if (phase != FlyPhase.IDLE) return effect()
@@ -53,11 +53,7 @@ class ClusterFlySession(
         val block = ClusterFlyGate.decide(conditions)
         if (block != FlyBlock.NONE) return effect(warning = block)
 
-        val steps = if (preArmed) {
-            ClusterFlySequencer.openPreArmed(nowMillis, conditions)
-        } else {
-            ClusterFlySequencer.open(nowMillis, conditions)
-        }
+        val steps = ClusterFlySequencer.open(nowMillis, conditions)
         phase = FlyPhase.ARMING
         flyStepAt = steps.first { it.command == FlyCommand.FLY_LEFT }.sendAtMillis
         return effect(steps = steps)
@@ -71,10 +67,7 @@ class ClusterFlySession(
     }
 
     /**
-     * The cluster's display is up and the first picture has arrived: the wait is over.
-     *
-     * Only the wait can turn into a picture. While arming the left step has not gone out, and in
-     * every other phase the layer is either already on or already going down.
+     * Display 1 is delivering frames and `1885 [74, 1]` has been accepted: the layer is live.
      */
     fun onDisplayReady(nowMillis: Long): FlyEffect {
         advance(nowMillis)
@@ -85,12 +78,7 @@ class ClusterFlySession(
         return effect()
     }
 
-    /**
-     * A tick. It exists for two things that must happen even when nothing else arrives: moving from
-     * [FlyPhase.ARMING] to the wait once the left step has gone out, and finishing a close. Three
-     * seconds without a display changes nothing on purpose — the session simply stays waiting, with
-     * no decoder created and nothing copied from the centre screen.
-     */
+    /** Advances time-bounded transitions (`ARMING -> WAITING_FOR_VIDEO`, `CLOSING -> IDLE`). */
     fun onWaitTimeout(nowMillis: Long): FlyEffect {
         advance(nowMillis)
         return effect()
@@ -102,8 +90,6 @@ class ClusterFlySession(
         val safety = safetyBlock(conditions)
 
         if (phase == FlyPhase.PUSHING && safety != null) {
-            // Stop the picture now; the factory would drop a close sent during the warning, so the
-            // close is owed until the warning clears.
             closeOwed = true
             phase = FlyPhase.CLOSING
             closeNavOffAt = nowMillis
@@ -120,7 +106,6 @@ class ClusterFlySession(
         return effect()
     }
 
-    /** The three states that stop a picture, independent of how recently a command went out. */
     private fun safetyBlock(conditions: FlyConditions): FlyBlock? = when {
         conditions.reversing -> FlyBlock.REVERSING
         conditions.radar -> FlyBlock.RADAR
@@ -128,10 +113,6 @@ class ClusterFlySession(
         else -> null
     }
 
-    /**
-     * The states that stop a *close*. Navigation is deliberately absent: the layer is already up, so
-     * the close must go out even if the picture that was flying has just gone away.
-     */
     private fun closeBlock(conditions: FlyConditions): FlyBlock = when {
         conditions.millisSinceLastClusterCommand < ClusterFlyGate.MIN_COMMAND_INTERVAL_MILLIS ->
             FlyBlock.TOO_SOON
@@ -147,13 +128,14 @@ class ClusterFlySession(
         return when (phase) {
             FlyPhase.PUSHING, FlyPhase.WAITING_FOR_VIDEO -> requestClose(nowMillis, conditions)
 
-            // The left step may not have gone out yet; nothing on the cluster needs taking down.
             FlyPhase.ARMING -> {
                 phase = FlyPhase.IDLE
-                effect()
+                flyStepAt = NO_TIME
+                effect(
+                    steps = listOf(FlyStep(FlyCommand.NAV_OFF, nowMillis, retraction = true)),
+                )
             }
 
-            // The close is owed and this call may be what clears the state that refused it.
             FlyPhase.CLOSING -> if (closeOwed) onSafety(conditions, nowMillis) else effect()
 
             FlyPhase.IDLE -> effect()
@@ -161,13 +143,8 @@ class ClusterFlySession(
     }
 
     /**
-     * 1885 went out but the cluster never asked for the picture, or 1885 never went out at all.
-     *
-     * Back to idle at once and the left step's time is cleared: running [advance] first would turn a
-     * stale `ARMING` into a wait the next swipe could not escape. The navigation flag and the
-     * factory's front message are taken back. No `FLY_RIGHT`: this page change never took effect, so
-     * there is nothing to cover. A picture already flowing is left alone; its close is the normal
-     * right swipe or the disconnect.
+     * Display 1 never produced a frame or `1885 [74, 1]` was refused: return to IDLE and clear
+     * `isNavigation` without sending `FLY_RIGHT`.
      */
     fun onAbort(nowMillis: Long): FlyEffect {
         if (phase != FlyPhase.ARMING && phase != FlyPhase.WAITING_FOR_VIDEO) {
@@ -178,25 +155,10 @@ class ClusterFlySession(
         closeNavOffAt = NO_TIME
         closeOwed = false
         return effect(
-            steps = listOf(
-                FlyStep(FlyCommand.NAV_MODE_OFF, nowMillis, retraction = true),
-                FlyStep(FlyCommand.NAV_OFF, nowMillis, retraction = true),
-                FlyStep(
-                    FlyCommand.NAV_BACK,
-                    nowMillis + ClusterFlySequencer.MCU_GAP_MILLIS,
-                    retraction = true,
-                ),
-            ),
+            steps = listOf(FlyStep(FlyCommand.NAV_OFF, nowMillis, retraction = true)),
         )
     }
 
-    /**
-     * Takes the layer down, or promises to.
-     *
-     * A close that arrives before the one-second interval is not dropped: it is placed at the
-     * boundary, which is the earliest moment the factory would accept it. A close under a radar or
-     * emergency call stops the picture now and is owed until the state clears.
-     */
     private fun requestClose(nowMillis: Long, conditions: FlyConditions): FlyEffect =
         when (val block = closeBlock(conditions)) {
             FlyBlock.NONE -> close(nowMillis, conditions)
@@ -213,9 +175,6 @@ class ClusterFlySession(
         val wait = (ClusterFlyGate.MIN_COMMAND_INTERVAL_MILLIS - conditions.millisSinceLastClusterCommand)
             .coerceAtLeast(0L)
         val at = nowMillis + wait
-        // The close list lives in the sequencer only. Moving the clock to the boundary is what makes
-        // its gate pass; a safety state that is still set comes back as no steps, and the close stays
-        // owed until that state clears.
         val steps = ClusterFlySequencer.close(
             at,
             conditions.copy(
@@ -240,7 +199,6 @@ class ClusterFlySession(
         if (phase == FlyPhase.ARMING && nowMillis >= flyStepAt) {
             phase = FlyPhase.WAITING_FOR_VIDEO
         }
-        // A close that is still owed must not fall back to idle: nobody has sent it yet.
         if (phase == FlyPhase.CLOSING && !closeOwed && nowMillis >= closeNavOffAt) {
             phase = FlyPhase.IDLE
             closeNavOffAt = NO_TIME
@@ -262,13 +220,10 @@ class ClusterFlySession(
             log(ClusterFlyLog.phase(effect.phase))
         }
         if (warning != null) log(ClusterFlyLog.blocked(warning))
-        // Commands are logged where they are sent, not here: a step cancelled by a newer gesture
-        // must not be recorded as if it had gone out.
         return effect
     }
 
     private companion object {
-        /** Before any step is due; the phase guards keep this from ever being compared meaningfully. */
         const val NO_TIME = Long.MAX_VALUE
     }
 }

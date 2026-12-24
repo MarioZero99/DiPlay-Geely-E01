@@ -5,12 +5,6 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/**
- * The layer's state machine, driven by numbers.
- *
- * The thing it must never do is push before the cluster's display is up: a cluster that keeps its
- * map page gets nothing, and nothing is copied from the centre screen to make up for it.
- */
 class ClusterFlySessionTest {
 
     private val session = ClusterFlySession()
@@ -31,11 +25,10 @@ class ClusterFlySessionTest {
         millisSinceLastClusterCommand = millisSinceLastClusterCommand,
     )
 
-    /** Left at 1000 ms: `FLY_LEFT` is due at 3000 ms, the display at 3100. */
     private fun pushing(): ClusterFlySession {
         session.onLeft(1_000L, openConditions())
-        session.onWaitTimeout(3_000L)
-        session.onDisplayReady(3_100L)
+        session.onWaitTimeout(2_000L)
+        session.onDisplayReady(2_050L)
         return session
     }
 
@@ -44,15 +37,13 @@ class ClusterFlySessionTest {
         val left = session.onLeft(1_000L, openConditions())
         assertEquals(FlyPhase.ARMING, left.phase)
         assertFalse(left.push)
-
-        // The wait does not begin until the fly step itself is due at 3000.
-        assertEquals(FlyPhase.ARMING, session.onWaitTimeout(2_000L).phase)
+        assertEquals(FlyPhase.ARMING, session.onWaitTimeout(1_050L).phase)
     }
 
     @Test
     fun `a wait with no display starts nothing`() {
         session.onLeft(1_000L, openConditions())
-        val late = session.onWaitTimeout(4_500L)
+        val late = session.onWaitTimeout(2_000L)
         assertFalse(late.push)
         assertEquals(FlyPhase.WAITING_FOR_VIDEO, late.phase)
     }
@@ -83,24 +74,19 @@ class ClusterFlySessionTest {
         assertEquals(FlyCommand.FLY_RIGHT, right.steps.first().command)
     }
 
-    /**
-     * The display can come up while a radar warning is already active. The picture stays away until
-     * the warning clears — the one state the warning line describes as forbidden.
-     */
     @Test
     fun `a display under radar is refused`() {
         session.onLeft(1_000L, openConditions())
-        session.onWaitTimeout(3_000L)
-        session.onSafety(openConditions(radar = true), 3_050L)
+        session.onWaitTimeout(2_000L)
+        session.onSafety(openConditions(radar = true), 2_020L)
 
-        val display = session.onDisplayReady(3_100L)
+        val display = session.onDisplayReady(2_050L)
 
         assertFalse(display.push)
         assertEquals(FlyPhase.WAITING_FOR_VIDEO, display.phase)
         assertEquals(FlyBlock.RADAR, display.warning)
     }
 
-    /** A right swipe made too quickly still has to close the layer; it just has to wait. */
     @Test
     fun `a right inside one second still closes at the boundary`() {
         pushing()
@@ -112,14 +98,6 @@ class ClusterFlySessionTest {
         assertEquals(2_800L, right.steps.first().sendAtMillis)
     }
 
-    /**
-     * Radar stops the picture at once, but the layer is still up. When the warning clears and the
-     * interval allows it, the close goes out instead of being forgotten.
-     */
-    /**
-     * A right swipe inside the interval while a safety state is also set: the close cannot go out
-     * now, and the gate's [FlyBlock.TOO_SOON] answer must not be mistaken for a dropped close.
-     */
     @Test
     fun `a too soon close under radar stays owed until it clears`() {
         pushing()
@@ -146,29 +124,21 @@ class ClusterFlySessionTest {
 
         assertEquals(FlyPhase.CLOSING, cleared.phase)
         assertEquals(FlyCommand.FLY_RIGHT, cleared.steps.first().command)
-        assertEquals(FlyCommand.NAV_BACK, cleared.steps.last().command)
+        assertEquals(FlyCommand.NAV_OFF, cleared.steps.last().command)
     }
 
     @Test
-    fun `abort from arming returns to idle without fly right`() {
+    fun `abort from arming returns to idle with nav off retraction and no fly right`() {
         session.onLeft(1_000L, openConditions())
         assertEquals(FlyPhase.ARMING, session.currentPhase)
 
-        val effect = session.onAbort(1_500L)
+        val effect = session.onAbort(1_050L)
         assertEquals(FlyPhase.IDLE, effect.phase)
         assertEquals(FlyPhase.IDLE, session.currentPhase)
         assertFalse(effect.push)
-        assertEquals(
-            listOf(FlyCommand.NAV_MODE_OFF, FlyCommand.NAV_OFF, FlyCommand.NAV_BACK),
-            effect.steps.map { it.command },
-        )
-        assertEquals(1_500L, effect.steps[0].sendAtMillis)
-        assertEquals(1_500L, effect.steps[1].sendAtMillis)
-        assertEquals(2_500L, effect.steps[2].sendAtMillis)
+        assertEquals(listOf(FlyCommand.NAV_OFF), effect.steps.map { it.command })
         assertTrue(effect.steps.all { it.retraction })
         assertFalse(effect.steps.any { it.command == FlyCommand.FLY_RIGHT })
-
-        assertEquals(FlyPhase.IDLE, session.onWaitTimeout(3_000L).phase)
 
         val next = session.onLeft(3_100L, openConditions())
         assertEquals(FlyPhase.ARMING, next.phase)
@@ -176,18 +146,14 @@ class ClusterFlySessionTest {
     }
 
     @Test
-    fun `abort from waiting returns to idle without fly right`() {
+    fun `abort from waiting returns to idle with nav off retraction and no fly right`() {
         session.onLeft(1_000L, openConditions())
-        session.onWaitTimeout(3_000L)
+        session.onWaitTimeout(2_000L)
         assertEquals(FlyPhase.WAITING_FOR_VIDEO, session.currentPhase)
 
-        val effect = session.onAbort(5_400L)
+        val effect = session.onAbort(2_400L)
         assertEquals(FlyPhase.IDLE, session.currentPhase)
-        assertEquals(
-            listOf(FlyCommand.NAV_MODE_OFF, FlyCommand.NAV_OFF, FlyCommand.NAV_BACK),
-            effect.steps.map { it.command },
-        )
-        assertEquals(1_000L, effect.steps[2].sendAtMillis - effect.steps[0].sendAtMillis)
+        assertEquals(listOf(FlyCommand.NAV_OFF), effect.steps.map { it.command })
         assertFalse(effect.steps.any { it.command == FlyCommand.FLY_RIGHT })
     }
 
@@ -200,7 +166,8 @@ class ClusterFlySessionTest {
         assertTrue(effect.push)
     }
 
-    @Test fun aDisplayWhileWaitingStartsThePicture() {
+    @Test
+    fun `a display while waiting starts the picture`() {
         val session = ClusterFlySession()
         val now = 10_000L
         val opened = session.onLeft(now, openConditions())
@@ -212,7 +179,8 @@ class ClusterFlySessionTest {
         assertTrue(effect.push)
     }
 
-    @Test fun aDisplayWhileArmingDoesNothing() {
+    @Test
+    fun `a display while arming does nothing`() {
         val session = ClusterFlySession()
         val effect = session.onLeft(10_000L, openConditions()).let {
             session.onDisplayReady(10_000L)
@@ -221,7 +189,8 @@ class ClusterFlySessionTest {
         assertFalse(effect.push)
     }
 
-    @Test fun aDisplayWhileIdleDoesNothing() {
+    @Test
+    fun `a display while idle does nothing`() {
         val effect = ClusterFlySession().onDisplayReady(0L)
         assertEquals(FlyPhase.IDLE, effect.phase)
         assertFalse(effect.push)

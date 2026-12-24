@@ -25,7 +25,33 @@ internal object FlyTrace {
     /** 必须放进 ExtraUtils 的 220 字节命令上限，含退出码包装。带 threadtime 方便去重对齐。 */
     internal const val COMMAND = "logcat -d -v threadtime -t 200 -s Extra:D '*:S'"
 
+    /**
+     * 在 shell 内用 grep 过滤掉高频轮询帧，避免 ExtraUtilsService ~2KB 输出缓冲截断最新帧。
+     * 匹配小端 opcode: 5d,07(1885) 5f,07(1887) 6b,07(1899) 6c,07(1900) 1e,07(1822) 2a,07(1834)。
+     */
+    internal const val PROTOCOL_COMMAND =
+        "logcat -d -v time -t 400 -s RPCUART:E '*:S' | grep -E '5d,07|5f,07|6b,07|6c,07|1e,07|2a,07'"
+
+    /** 单独抓取 HDMI 副屏帧率与 Display 1 状态，同样避免被 RPCUART 挤爆 2KB 输出缓冲。 */
+    internal const val HDMI_COMMAND =
+        "logcat -d -v time -t 60 -s SurfaceFlinger:I DisplayManagerService:D '*:S' | grep -E 'HDMI|Display 1'"
+
+    internal const val PROTOCOL_CAPTURE_DELAY_MILLIS = 500L
+
+    /** 高频轮询噪声 opcode（车况/心跳/温度/电源等），过滤掉以免淹没仪表/导航协议帧。 */
+    private val ignoredOpcodes = setOf(
+        0x061a, // 1562 periodic device/vehicle info poll
+        0x0759, // 1881 periodic sensor poll
+        0x0081, // 129 MCULog ack
+        0x0670, // 1648 periodic poll
+        0x071c, // 1820 periodic power/body callback
+    )
+
+    /** 默认关闭高频调试协议抓取，避免每次飞屏在 MT6735 上起 root logcat 进程产生 rc=1 噪声与抖动。 */
+    internal var protocolTraceEnabled: Boolean = false
+
     internal var dumpOverrideForTest: (() -> Pair<Int?, String>)? = null
+    internal var protocolDumpOverrideForTest: (() -> Pair<Int?, String>)? = null
 
     /** Each key: the word in the log and the substring that proves Extra processed it. */
     private val keys = listOf(
@@ -180,5 +206,110 @@ internal object FlyTrace {
             return null to ""
         }
         return RootShellBridge.executeWithOutput(COMMAND, timeoutMillis = RootShellBridge.ROOT_COMMAND_TIMEOUT_MILLIS)
+    }
+
+    /**
+     * 延迟抓取一次完整的仪表/CAN/HDMI 通讯协议快照，解码非轮询 UART 帧并写入 DiagLog。
+     */
+    fun captureProtocol(which: String, delayMillis: Long = PROTOCOL_CAPTURE_DELAY_MILLIS) {
+        val override = protocolDumpOverrideForTest
+        if (override != null) {
+            recordProtocol(which, override())
+            return
+        }
+        if (!protocolTraceEnabled) return
+        Thread({
+            if (delayMillis > 0L) {
+                try {
+                    Thread.sleep(delayMillis)
+                } catch (_: InterruptedException) {
+                    return@Thread
+                }
+            }
+            if (!RootShellBridge.isAvailable()) {
+                DiagLog.w(TAG, "fly.can $which skipped, ExtraUtilsService missing")
+                return@Thread
+            }
+            val dump = RootShellBridge.executeWithOutput(
+                PROTOCOL_COMMAND,
+                timeoutMillis = RootShellBridge.ROOT_COMMAND_TIMEOUT_MILLIS,
+            )
+            recordProtocol(which, dump)
+            val hdmiDump = RootShellBridge.executeWithOutput(
+                HDMI_COMMAND,
+                timeoutMillis = RootShellBridge.ROOT_COMMAND_TIMEOUT_MILLIS,
+            )
+            hdmiDump.second.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList().takeLast(8)
+                .forEach { line -> DiagLog.i(TAG, "fly.hdmi $which ${line.take(200)}") }
+        }, "fly-can-trace-$which").apply { isDaemon = true }.start()
+    }
+
+    private fun recordProtocol(which: String, dump: Pair<Int?, String>) {
+        val (rc, body) = dump
+        if (rc != null && rc != 0) {
+            DiagLog.w(TAG, "fly.can $which logcat rc=$rc body=${body.take(160)}")
+        }
+        parseProtocolDump(which, body).forEach { line -> DiagLog.i(TAG, line) }
+    }
+
+    /**
+     * 解析 `PROTOCOL_COMMAND` 的 logcat 输出：
+     * - `RPCUART` 的 `uart write=`/`uart read=` 帧解出 opcode (hex+dec) 和 payload（过滤高频轮询）
+     * - `IPKServer` 的 CAN/AlbumService 行
+     * - `DisplayManagerService` (Display 1)、`SurfaceFlinger` (HDMI Screen)、`MultiGestureMonitor`
+     */
+    internal fun parseProtocolDump(which: String, body: String): List<String> {
+        val rawLines = body.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
+        val uartLines = mutableListOf<String>()
+        val ipkLines = mutableListOf<String>()
+        val hdmiLines = mutableListOf<String>()
+
+        for (line in rawLines) {
+            when {
+                line.contains("uart write=") || line.contains("uart read=") -> {
+                    formatUartLine(which, line)?.let(uartLines::add)
+                }
+                line.contains("IPKServer:") -> {
+                    if (line.contains("CAN_DataPackage") ||
+                        line.contains("CAN_SetInfo") ||
+                        line.contains("AlbumService") ||
+                        line.contains("onCallback")
+                    ) {
+                        ipkLines += "fly.ipk $which ${line.take(200)}"
+                    }
+                }
+                line.contains("Display 1") ||
+                    line.contains("HDMI Screen") ||
+                    line.contains("MultiGestureMonitor") -> {
+                    hdmiLines += "fly.hdmi $which ${line.take(200)}"
+                }
+            }
+        }
+
+        val out = mutableListOf<String>()
+        out += "fly.can $which summary rawLines=${rawLines.size} uart=${uartLines.size} ipk=${ipkLines.size} hdmi=${hdmiLines.size}"
+        out += uartLines.takeLast(40)
+        out += ipkLines.takeLast(20)
+        out += hdmiLines.takeLast(16)
+        return out
+    }
+
+    private fun formatUartLine(which: String, line: String): String? {
+        val isWrite = line.contains("uart write=")
+        val marker = if (isWrite) "uart write=" else "uart read="
+        val idx = line.indexOf(marker)
+        if (idx < 0) return null
+        val hexPart = line.substring(idx + marker.length).trim().substringBefore(' ')
+        val bytes = hexPart.split(',')
+        if (bytes.size < 10) return null
+        val opLo = bytes[7].toIntOrNull(16) ?: return null
+        val opHi = bytes[8].toIntOrNull(16) ?: return null
+        val opcode = (opHi shl 8) or opLo
+        if (opcode in ignoredOpcodes) return null
+        val ts = if (line.length >= 18) line.substring(6, 18) else ""
+        val dir = if (isWrite) "WRITE" else "READ"
+        val payload = bytes.drop(9).take(16).joinToString(",")
+        val hexOp = opcode.toString(16).padStart(4, '0')
+        return "fly.can $which $ts $dir op=0x$hexOp($opcode) data=$payload"
     }
 }

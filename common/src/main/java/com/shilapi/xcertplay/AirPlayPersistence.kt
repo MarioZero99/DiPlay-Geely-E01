@@ -10,6 +10,8 @@ import com.shilapi.xcertplay.airplay.AirPlayIdentity
 import com.shilapi.xcertplay.airplay.PairingStore
 import com.shilapi.xcertplay.airplay.SafeAreaCodec
 import com.shilapi.xcertplay.airplay.SafeAreaRect
+import com.shilapi.xcertplay.instrument.fly.FlyClusterCrop
+import com.shilapi.xcertplay.instrument.fly.FlyClusterCropSettings
 import com.shilapi.xcertplay.media.NavigationAudioStream
 import com.shilapi.xcertplay.network.ExistingWifiDriverCredentials
 import com.shilapi.xcertplay.network.existingWifiPassphraseFor
@@ -80,6 +82,9 @@ object AirPlayPersistence {
     private const val KEY_HIDE_TOP_BAR = "hide_top_bar"
     private const val KEY_HIDE_BOTTOM_BAR = "hide_bottom_bar"
     private const val KEY_SAFE_AREA_DRAW_OUTSIDE = "safe_area_draw_outside"
+    private const val KEY_CLUSTER_CROP_ZOOM_PERCENT = "cluster_crop_zoom_percent"
+    private const val KEY_CLUSTER_CROP_CENTER_U_PERCENT = "cluster_crop_center_u_percent"
+    private const val KEY_CLUSTER_CROP_CENTER_V_PERCENT = "cluster_crop_center_v_percent"
     private const val KEY_AUTO_START_ON_BOOT = "auto_start_on_boot"
     private const val KEY_AUTO_CAR_HOTSPOT = "auto_car_hotspot"
     private const val KEY_APP_SKIN = "app_skin"
@@ -699,6 +704,37 @@ object AirPlayPersistence {
             .putBoolean(KEY_SAFE_AREA_DRAW_OUTSIDE, drawOutside)
             .apply()
     }
+
+    /** Single-stream Display 1 crop/zoom settings used by `FlyTextureMirror`. */
+    fun loadClusterCropSettings(context: Context): FlyClusterCropSettings {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        return FlyClusterCropSettings(
+            zoomPercent = prefs.getInt(
+                KEY_CLUSTER_CROP_ZOOM_PERCENT,
+                FlyClusterCropSettings.DEFAULT_ZOOM_PERCENT,
+            ),
+            centerUPercent = prefs.getInt(
+                KEY_CLUSTER_CROP_CENTER_U_PERCENT,
+                FlyClusterCropSettings.DEFAULT_CENTER_U_PERCENT,
+            ),
+            centerVPercent = prefs.getInt(
+                KEY_CLUSTER_CROP_CENTER_V_PERCENT,
+                FlyClusterCropSettings.DEFAULT_CENTER_V_PERCENT,
+            ),
+        ).sanitized()
+    }
+
+    fun saveClusterCropSettings(context: Context, settings: FlyClusterCropSettings) {
+        val safe = settings.sanitized()
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putInt(KEY_CLUSTER_CROP_ZOOM_PERCENT, safe.zoomPercent)
+            .putInt(KEY_CLUSTER_CROP_CENTER_U_PERCENT, safe.centerUPercent)
+            .putInt(KEY_CLUSTER_CROP_CENTER_V_PERCENT, safe.centerVPercent)
+            .apply()
+    }
+
+    fun loadClusterCrop(context: Context): FlyClusterCrop =
+        loadClusterCropSettings(context).toCrop()
 
     fun loadSafeAreaRect(context: Context, widthPixels: Int, heightPixels: Int): SafeAreaRect? {
         require(widthPixels > 0 && heightPixels > 0) { "Activity dimensions must be positive" }

@@ -166,17 +166,45 @@ class ClusterFlyMcuTest {
         val binder = RecordingBinder(succeeds = true)
         assertEquals(true, ClusterFlyMcu.send1899Guide(active = true, binder = binder))
         assertEquals(1899, binder.opcode)
-        assertEquals(listOf(15.toByte(), 0.toByte()), binder.payload.toList())
-        assertEquals(7, ClusterFlyMcu.guideFrames1899(active = true).size)
-        assertEquals(2, ClusterFlyMcu.guideFrames1899(active = false).size)
+        assertEquals(
+            listOf(
+                14, 12, 0x11,
+                0x44, 0x00, 0x69, 0x00, 0x50, 0x00, 0x6c, 0x00, 0x61, 0x00, 0x79, 0x00,
+            ).map { it.toByte() },
+            binder.payload.toList(),
+        )
+        assertEquals(8, ClusterFlyMcu.guideFrames1899(active = true).size)
+        assertEquals(9, ClusterFlyMcu.guideFrames1899(active = false).size)
+        assertEquals(
+            listOf(14, 2, 0x11, 0x20, 0x00).map { it.toByte() },
+            ClusterFlyMcu.guideFrames1899(active = false).last().toList(),
+        )
     }
 
     @Test
-    fun `send1899Batch sends status and guidance reusing the same binder`() {
-        val binder = RecordingBinder(succeeds = true)
-        assertEquals(true, ClusterFlyMcu.send1899Batch(active = true, binder = binder))
-        assertEquals(1899, binder.opcode)
-        assertEquals(listOf(15.toByte(), 0.toByte()), binder.payload.toList())
+    fun `sendNavInit and sendNavCleanup follow verified E01 opcode order`() {
+        val initBinder = RecordingBinder(succeeds = true)
+        assertEquals(true, ClusterFlyMcu.sendNavInit(binder = initBinder))
+        assertEquals(11, initBinder.writes.size)
+        assertEquals(1899 to listOf<Byte>(15, 0), initBinder.writes[0])
+        assertEquals(1899 to listOf<Byte>(6, 1), initBinder.writes[1])
+        assertEquals(1900 to ClusterFlyMcu.payload1900(true).toList(), initBinder.writes[2])
+        assertEquals(1899 to listOf<Byte>(7, 1), initBinder.writes[3])
+
+        val cleanupBinder = RecordingBinder(succeeds = true)
+        assertEquals(true, ClusterFlyMcu.sendNavCleanup(binder = cleanupBinder))
+        assertEquals(11, cleanupBinder.writes.size)
+        assertEquals(1899 to listOf<Byte>(7, 0), cleanupBinder.writes[0])
+        assertEquals(1899 to listOf<Byte>(15, 1), cleanupBinder.writes[6])
+        assertEquals(1899 to listOf<Byte>(14, 2, 0x11, 0x20, 0x00), cleanupBinder.writes[8])
+        assertEquals(1899 to listOf<Byte>(6, 0), cleanupBinder.writes[9])
+        assertEquals(1900 to ClusterFlyMcu.payload1900(false).toList(), cleanupBinder.writes[10])
+    }
+
+    @Test
+    fun `album log line names show or hide`() {
+        assertEquals("fly.broadcast album hide sent", ClusterFlyLog.album(shown = false))
+        assertEquals("fly.broadcast album show sent", ClusterFlyLog.album(shown = true))
     }
 
     private class RecordingBinder(private val succeeds: Boolean) : Binder() {
@@ -184,6 +212,7 @@ class ClusterFlyMcuTest {
         var control: Byte = -1
         var opcode: Int = -1
         var payload: ByteArray = ByteArray(0)
+        val writes = mutableListOf<Pair<Int, List<Byte>>>()
 
         override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
             this.code = code
@@ -191,6 +220,7 @@ class ClusterFlyMcuTest {
             control = data.readByte()
             opcode = data.readInt()
             payload = data.createByteArray() ?: ByteArray(0)
+            writes += opcode to payload.toList()
             reply?.writeNoException()
             reply?.writeInt(if (succeeds) 1 else 0)
             return true

@@ -47,8 +47,8 @@
     <string name="hotspot_hint_existing">Same Wi-Fi network · Connect the car and the iPhone to one Wi-Fi network in the car’s settings, and keep Bluetooth on.</string>
     <string name="hotspot_mode_manual_desc">Use the car’s own hotspot. Select 5 GHz in car settings if available.</string>
     <string name="same_wifi_network">Same Wi-Fi network</string>
-    <string name="hotspot_mode_existing_wifi_desc">Join a Wi-Fi network that already exists — a phone hotspot or a router. The iPhone joins the same one. The car’s own hotspot is switched off and not used.</string>
-    <string name="existing_wifi_hint">Connect the car to the same Wi-Fi as your iPhone, in the car’s own Wi-Fi settings: an Android phone’s hotspot, a router, or the iPhone’s personal hotspot. DiPlay reads the network’s name and details from the car; the password is the one part it may not be able to.</string>
+    <string name="hotspot_mode_existing_wifi_desc">Join a Wi-Fi network that already exists — an Android phone hotspot, portable Wi-Fi, or a router. The iPhone joins the same one. The car’s own hotspot is switched off and not used.</string>
+    <string name="existing_wifi_hint">Connect the car to the same Wi-Fi as your iPhone, in the car’s own Wi-Fi settings: an Android phone’s hotspot, portable Wi-Fi, or a router (not the same iPhone’s Personal Hotspot, which conflicts with wireless CarPlay on iOS). DiPlay reads the network’s name and details from the car; the password is the one part it may not be able to.</string>
     <string name="existing_wifi_joined">Car is on · %1$s</string>
     <string name="existing_wifi_not_joined">Car is not on any Wi-Fi yet · Connect it in the car’s Wi-Fi settings.</string>
     <string name="existing_wifi_password_title">The Wi-Fi the car is on</string>
@@ -543,4 +543,19 @@
     <string name="update_error_busy">The update server is busy right now. Try again in a few minutes.</string>
     <string name="update_error_freed">The download stopped because the car needed the space back. The card follows it again on the next check.</string>
     <string name="update_error_insecure">The update link only downloads from an HTTPS address. These releases are downloaded from GitHub.</string>
+    <string name="cluster_crop_title">Cluster Map Crop &amp; Zoom</string>
+    <string name="cluster_crop_description">Fine-tune the single-stream region mirrored onto the instrument cluster. Updates live without reconnecting.</string>
+    <string name="cluster_crop_zoom">Zoom</string>
+    <string name="cluster_crop_horizontal">Horizontal (Left / Right)</string>
+    <string name="cluster_crop_vertical">Vertical (Down / Up)</string>
+    <string name="cluster_crop_left">Left</string>
+    <string name="cluster_crop_right">Right</string>
+    <string name="cluster_crop_down">Down</string>
+    <string name="cluster_crop_up">Up</string>
+    <string name="cluster_crop_preset_map">Default Map</string>
+    <string name="cluster_crop_preset_full">Full Frame</string>
+    <string name="cluster_crop_done">Done</string>
+    <string name="cluster_crop_open_in_carplay">Adjust Live in CarPlay</string>
+    <string name="cluster_crop_armed_hint">Overlay armed. Open CarPlay to adjust live.</string>
+    <string name="cluster_crop_overlay_status">Mirror %1$s · Horizontal %2$d%% · Vertical %3$d%%</string>
 </resources>

@@ -181,4 +181,38 @@ class FlyTraceTest {
         """.trimIndent()
         assertEquals(PageProof.MISSING, FlyTrace.resolveDeviceWitness(intact, 0 to intact).proof)
     }
+
+    @Test fun protocolCommandFitsTheRootBridgeLimit() {
+        val wrapped = "{ ${FlyTrace.PROTOCOL_COMMAND}; } 2>&1; rc=\$?; echo __RC:\$rc"
+        assertTrue(
+            "wrapped protocol command is ${wrapped.toByteArray(Charsets.UTF_8).size} bytes",
+            wrapped.toByteArray(Charsets.UTF_8).size <= 220,
+        )
+        val wrappedHdmi = "{ ${FlyTrace.HDMI_COMMAND}; } 2>&1; rc=\$?; echo __RC:\$rc"
+        assertTrue(
+            "wrapped hdmi command is ${wrappedHdmi.toByteArray(Charsets.UTF_8).size} bytes",
+            wrappedHdmi.toByteArray(Charsets.UTF_8).size <= 220,
+        )
+    }
+
+    @Test fun parseProtocolDumpDecodesClusterOpcodesAndFiltersPollingNoise() {
+        val body = """
+            11-26 10:25:10.213  1323  1508 D MultiGestureMonitor: notifyFlingerRecognizedCompleted , direction is left
+            11-26 10:25:10.215   161   161 E RPCUART : uart write=a5,5a,01,01,25,19,00,1a,06,16,00,00,00,00
+            11-26 10:25:10.218   161   161 E RPCUART : uart write=a5,5a,01,02,25,19,00,5d,07,4a,01,00,00,00
+            11-26 10:25:10.221   161   169 E RPCUART : uart read=a5,5a,01,02,25,1a,00,5d,07,06,00,00,00,00
+            11-26 10:25:10.929   242   242 I SurfaceFlinger: [HDMI Screen (type:1)] fps:19.03
+            11-26 10:25:11.079  2097  2113 D IPKServer:  @CAN_DataPackage@  sendArray:7 3
+        """.trimIndent()
+
+        val parsed = FlyTrace.parseProtocolDump("left-500", body)
+
+        assertEquals("fly.can left-500 summary rawLines=6 uart=2 ipk=1 hdmi=2", parsed.first())
+        assertTrue(parsed.any { it == "fly.can left-500 10:25:10.218 WRITE op=0x075d(1885) data=4a,01,00,00,00" })
+        assertTrue(parsed.any { it == "fly.can left-500 10:25:10.221 READ op=0x075d(1885) data=06,00,00,00,00" })
+        assertTrue(parsed.none { it.contains("0x061a") })
+        assertTrue(parsed.any { it.startsWith("fly.ipk left-500 ") && it.contains("CAN_DataPackage") })
+        assertTrue(parsed.any { it.startsWith("fly.hdmi left-500 ") && it.contains("HDMI Screen (type:1)") })
+        assertTrue(parsed.any { it.startsWith("fly.hdmi left-500 ") && it.contains("MultiGestureMonitor") })
+    }
 }

@@ -119,6 +119,10 @@ import com.shilapi.xcertplay.instrument.fly.ClusterFlyLog
 import com.shilapi.xcertplay.instrument.fly.ClusterFlyMcu
 import com.shilapi.xcertplay.instrument.fly.ClusterFlySequencer
 import com.shilapi.xcertplay.instrument.fly.ClusterFlyWarning
+import com.shilapi.xcertplay.instrument.fly.XingruiTbtEncoder
+import com.shilapi.xcertplay.navigation.CarPlayRouteGuidance
+import com.shilapi.xcertplay.vehicle.XingruiClimateSnapshot
+import com.shilapi.xcertplay.vehicle.XingruiClimateSource
 import com.shilapi.xcertplay.instrument.fly.FlyBlock
 import com.shilapi.xcertplay.instrument.fly.FlyChain
 import com.shilapi.xcertplay.instrument.fly.FlyChainLog
@@ -191,6 +195,20 @@ class CarPlayHostActivity : ComponentActivity() {
     private var flyChain: FlyChain? = null
     /** True between the start of a teardown and the moment the cluster surface is gone. */
     private var flyClosing = false
+    /** True while we have hidden IPKServer's Display 1 AlbumService overlay (`type=2026`). */
+    private var flyAlbumHidden = false
+    /** Reflection-based reader for Xingrui ECarX AdaptAPI climate and PM2.5 readings. */
+    private var climateSource: XingruiClimateSource? = null
+    @Volatile private var latestClimate: XingruiClimateSnapshot? = null
+    /** True between NAV_ON and NAV_OFF while the cluster accepts opcode 1899 TBT updates. */
+    @Volatile private var flyNavActive = false
+    private val flyTbtLock = Any()
+    private var lastTbtGuidance: CarPlayRouteGuidance? = null
+    private var lastTbtFrames: List<ByteArray>? = null
+    private var lastTbtSentMs: Long = 0L
+    private val flyTbtExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "diplay-fly-tbt").apply { isDaemon = true }
+    }
     /** A centre Surface that arrived while a fly was live; handed to the decoder after the teardown. */
     private var flyPendingCenter: Surface? = null
     /** Extra's logcat snapshot taken just before `FLY_LEFT`/`FLY_RIGHT` broadcast is sent. */
@@ -374,6 +392,7 @@ class CarPlayHostActivity : ComponentActivity() {
     private var adapterStatusView: TextView? = null
     private var hotspotStatusView: TextView? = null
     private var safeAreaEditor: View? = null
+    private var clusterCropEditor: com.shilapi.xcertplay.instrument.fly.FlyClusterCropOverlayView? = null
     private var safeAreaEditorView: SafeAreaEditorView? = null
     private var safeAreaEditSize: DisplaySize? = null
     private var safeAreaEditorActive = false
@@ -678,6 +697,7 @@ class CarPlayHostActivity : ComponentActivity() {
         hideTopBar = AirPlayPersistence.loadHideTopBar(this)
         hideBottomBar = AirPlayPersistence.loadHideBottomBar(this)
         safeAreaDrawOutside = AirPlayPersistence.loadSafeAreaDrawOutside(this)
+        // XingruiClimateSource is fixed against AirConditioner.apk, kept uncalled for now.
         locationReportingEnabled = AirPlayPersistence.loadLocationReportingEnabled(this)
         locationPermissionAvailable = hasFineLocationPermission()
         mfiTarget = AirPlayPersistence.loadMfiTarget(this)
@@ -836,6 +856,12 @@ class CarPlayHostActivity : ComponentActivity() {
                 AirPlayPersistence.loadAdvancedAudioChannelMapping(this)
         maybeStartCarPlay()
         applyFullscreenMode()
+        if (com.shilapi.xcertplay.instrument.fly.FlyLiveCrop.consumeEditorRequest()) {
+            clusterCropEditor?.apply {
+                reloadFromPersistence()
+                visibility = View.VISIBLE
+            }
+        }
     }
 
     // The wheel's voice key is deliberately not answered here. It reaches the focused window, but on
@@ -886,6 +912,9 @@ class CarPlayHostActivity : ComponentActivity() {
         dismissClusterFly()
         clusterFly?.close()
         clusterFly = null
+        climateSource?.close()
+        climateSource = null
+        flyTbtExecutor.shutdownNow()
         mainHandler.removeCallbacks(applyDisplaySize)
         mainHandler.removeCallbacks(expireOldLogLines)
         mainHandler.removeCallbacks(refreshUsbList)
@@ -941,6 +970,13 @@ class CarPlayHostActivity : ComponentActivity() {
         // built for a settings overlay nothing opens, which left the feature unreachable.
         root.addView(
             buildSafeAreaEditor().apply { visibility = View.GONE }.also { safeAreaEditor = it },
+            FrameLayout.LayoutParams(-1, -1),
+        )
+        root.addView(
+            com.shilapi.xcertplay.instrument.fly.FlyClusterCropOverlayView(
+                this,
+                onDone = { clusterCropEditor?.visibility = View.GONE },
+            ).apply { visibility = View.GONE }.also { clusterCropEditor = it },
             FrameLayout.LayoutParams(-1, -1),
         )
         // Last in the tree, so it is the only thing a touch can reach while it is up: the bar takes
@@ -2329,6 +2365,7 @@ class CarPlayHostActivity : ComponentActivity() {
             },
         )
         controller = next
+        next.routeGuidanceListener = { guidance -> onClusterRouteGuidance(guidance) }
         CarPlayMediaKeys.attach(this, next)
         CarPlayBackgroundSession.store(next, renderer, size.width, size.height, this) { terminate, completion ->
             runOnUiThread {
@@ -2592,6 +2629,12 @@ class CarPlayHostActivity : ComponentActivity() {
                     runOnUiThread { report(witness) }
                 }
             },
+            sendDirect1885 = { open ->
+                val ok = ClusterFlyMcu.send1885(open)
+                DiagLog.i(ClusterFlyLog.TAG, ClusterFlyLog.mcu1885(open, ok))
+                FlyTrace.captureProtocol(if (open) "direct-left-500" else "direct-right-500", 500L)
+                ok
+            },
         ).also { clusterFly = it }
 
     /**
@@ -2647,7 +2690,11 @@ class CarPlayHostActivity : ComponentActivity() {
                 return@FlyClusterPresentation
             }
             clusterFly?.onMirrorStarted()
-            val mirror = FlyTextureMirror { line -> DiagLog.i(ClusterFlyLog.TAG, line) }
+            val crop = AirPlayPersistence.loadClusterCrop(this)
+            val mirror = FlyTextureMirror(clusterCrop = crop) { line ->
+                DiagLog.i(ClusterFlyLog.TAG, line)
+            }
+            com.shilapi.xcertplay.instrument.fly.FlyLiveCrop.attach(mirror)
             val handoff = FlyOutputHandoff(
                 replaceOutput = { surface, applied ->
                     val media = sink
@@ -2720,7 +2767,7 @@ class CarPlayHostActivity : ComponentActivity() {
             return
         }
         chain.show = FlyChainLog.TRUE
-        DiagLog.i(ClusterFlyLog.TAG, "fly.display show ok")
+        DiagLog.i(ClusterFlyLog.TAG, "fly.display show ok type=${presentation.appliedWindowType}")
         flyClusterPresentation = presentation
     }
 
@@ -2740,6 +2787,8 @@ class CarPlayHostActivity : ComponentActivity() {
 
     /** Takes the cluster window down. Called on the main thread, after a right swipe or a failure. */
     private fun dismissClusterFly() {
+        resetClusterTbtState()
+        restoreClusterAlbumIfHidden()
         if (flyClosing) return
         flyClosing = true
         val presentation = flyClusterPresentation
@@ -2759,6 +2808,7 @@ class CarPlayHostActivity : ComponentActivity() {
                 flyHandoff = null
                 // A failure path leaves the handoff idle without ever closing the mirror; close is
                 // idempotent, so the thread and its Looper go even when `end` had nothing to do.
+                flyMirror?.let { com.shilapi.xcertplay.instrument.fly.FlyLiveCrop.detach(it) }
                 flyMirror?.close()
                 flyMirror = null
                 flyClosing = false
@@ -2776,83 +2826,122 @@ class CarPlayHostActivity : ComponentActivity() {
         mainHandler.postDelayed({ if (flyClosing) finish() }, FLY_TEARDOWN_FALLBACK_MILLIS)
     }
 
+    private fun setClusterAlbumVisible(shown: Boolean) {
+        flyAlbumHidden = !shown
+        sendBroadcast(
+            Intent(ClusterFlySequencer.ACTION_ALBUM_SHOW)
+                .setPackage(ClusterFlySequencer.PACKAGE_IPKSERVER)
+                .putExtra(ClusterFlySequencer.EXTRA_ALBUM_IS_SHOW, shown),
+        )
+        DiagLog.i(ClusterFlyLog.TAG, ClusterFlyLog.album(shown))
+    }
+
+    private fun restoreClusterAlbumIfHidden() {
+        if (!flyAlbumHidden) return
+        setClusterAlbumVisible(true)
+    }
+
+    private fun resetClusterTbtState() {
+        flyNavActive = false
+        synchronized(flyTbtLock) {
+            lastTbtGuidance = null
+            lastTbtFrames = null
+            lastTbtSentMs = 0L
+        }
+    }
+
+    private fun onClusterRouteGuidance(guidance: CarPlayRouteGuidance) {
+        if (!flyNavActive) return
+        val now = System.currentTimeMillis()
+        var shouldLog = false
+        val framesToSend = synchronized(flyTbtLock) {
+            val prev = lastTbtGuidance
+            val urgent = prev == null ||
+                prev.routeActive != guidance.routeActive ||
+                prev.maneuverType != guidance.maneuverType ||
+                prev.drivingSide != guidance.drivingSide ||
+                prev.roadName != guidance.roadName
+            if (!urgent && now - lastTbtSentMs < FLY_TBT_MIN_INTERVAL_MS) return
+            val encoded = XingruiTbtEncoder.encode(guidance)
+            val delta = XingruiTbtEncoder.diff(lastTbtFrames, encoded)
+            if (delta.isEmpty()) return
+            lastTbtGuidance = guidance
+            lastTbtFrames = encoded
+            lastTbtSentMs = now
+            shouldLog = urgent
+            delta
+        }
+        try {
+            flyTbtExecutor.execute {
+                val ok = ClusterFlyMcu.send1899Frames(framesToSend)
+                if (!ok) {
+                    DiagLog.w(ClusterFlyLog.TAG, "fly.tbt 1899 send failed frames=${framesToSend.size}")
+                } else if (shouldLog) {
+                    DiagLog.i(
+                        ClusterFlyLog.TAG,
+                        "fly.tbt sent ok active=${guidance.routeActive} type=${guidance.maneuverType} " +
+                            "dist=${guidance.distanceMeters} rem=${guidance.remainingMeters ?: "-"} " +
+                            "eta=${guidance.remainingSeconds ?: "-"} road=${guidance.roadName} frames=${framesToSend.size}",
+                    )
+                }
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            // Activity shutting down.
+        }
+    }
+
     /**
-     * The factory commands, in the order the sequencer asks for them.
-     *
-     * The navigation broadcast names AutoNaviReceiver: it sets the factory's navigation flag on
-     * EXTRA_STATE 8. Opcodes 1900 and 1887 are written straight to RpcService, the same parcel the
-     * factory's own proxy writes. The page flip (1885) is not written here: only Extra's
-     * ThreeFingerReceiver may lift the map page, so this names it with a three-finger broadcast and
-     * waits for its log to say the write happened.
-     *
-     * True means the command got out. For the page broadcast that only means it was handed to the
-     * system; the page proof in Extra's log is what decides whether the picture attaches.
+     * Executes the E01 cluster projection sequence verified against Xingrui `IPKServer` /
+     * `Extraservice` and `06Link`:
+     * - `NAV_ON`: `1899 [15,0]` -> `1899 [6,1]` -> `1900 [1,1]` -> `1899` bootstrap TBT frames,
+     *   then hides `IPKServer`'s `AlbumService` (`type=2026`) on Display 1.
+     * - `FLY_LEFT` / `FLY_RIGHT`: direct `1885 [74, 1/2]` to `RpcService`.
+     * - `NAV_OFF`: `1899` reset frames (with `[15,1]` and 5-byte UTF-16LE space) -> `1899 [6,0]`
+     *   -> `1900 [1,0]`, then restores `AlbumService` (`isShow=true`).
      */
     private fun sendFlyCommand(command: FlyCommand): Boolean = when (command) {
-        FlyCommand.NAV_MODE_ON, FlyCommand.NAV_MODE_OFF -> {
-            val on = command == FlyCommand.NAV_MODE_ON
-            val ok = ClusterFlyMcu.send1900(on)
-            DiagLog.i(ClusterFlyLog.TAG, ClusterFlyLog.mcu1900(on, ok))
-            val ok1899 = ClusterFlyMcu.send1899Batch(on)
-            DiagLog.i(ClusterFlyLog.TAG, ClusterFlyLog.mcu1899(on, ok1899))
-            ok
-        }
-
-        FlyCommand.NAV_FRONT, FlyCommand.NAV_BACK -> {
-            val front = command == FlyCommand.NAV_FRONT
-            val ok = ClusterFlyMcu.send(front)
-            DiagLog.i(ClusterFlyLog.TAG, ClusterFlyLog.mcu(front, ok))
-            ok
-        }
-
         FlyCommand.NAV_ON -> {
-            sendBroadcast(
-                Intent(ClusterFlySequencer.ACTION_NAV_STATE)
-                    .setClassName(ClusterFlySequencer.PACKAGE_EXTRASERVICE, ClusterFlySequencer.RECEIVER_NAV_STATE)
-                    .putExtra(ClusterFlySequencer.EXTRA_KEY_TYPE, ClusterFlySequencer.KEY_TYPE_NAV_STATE)
-                    .putExtra(ClusterFlySequencer.EXTRA_STATE, ClusterFlySequencer.STATE_NAV_ON),
-            )
-            DiagLog.i(ClusterFlyLog.TAG, ClusterFlyLog.broadcast(true))
-            // The main log is wiped in about ten seconds; pull Extra's lines while they are here.
-            FlyTrace.capture("open")
-            true
+            val ok = ClusterFlyMcu.sendNavInit()
+            DiagLog.i(ClusterFlyLog.TAG, ClusterFlyLog.mcu1899(true, ok))
+            DiagLog.i(ClusterFlyLog.TAG, ClusterFlyLog.mcu1900(true, ok))
+            if (ok) {
+                flyNavActive = true
+                synchronized(flyTbtLock) {
+                    lastTbtGuidance = null
+                    lastTbtFrames = null
+                    lastTbtSentMs = 0L
+                }
+                setClusterAlbumVisible(false)
+                val current = controller?.currentRouteGuidance
+                if (current != null && current.routeActive) {
+                    onClusterRouteGuidance(current)
+                }
+            }
+            FlyTrace.captureProtocol("nav-on-300", 300L)
+            ok
         }
 
         FlyCommand.NAV_OFF -> {
-            sendBroadcast(
-                Intent(ClusterFlySequencer.ACTION_NAV_STATE)
-                    .setClassName(ClusterFlySequencer.PACKAGE_EXTRASERVICE, ClusterFlySequencer.RECEIVER_NAV_STATE)
-                    .putExtra(ClusterFlySequencer.EXTRA_KEY_TYPE, ClusterFlySequencer.KEY_TYPE_NAV_STATE)
-                    .putExtra(ClusterFlySequencer.EXTRA_STATE, ClusterFlySequencer.STATE_NAV_OFF),
-            )
-            DiagLog.i(ClusterFlyLog.TAG, ClusterFlyLog.broadcast(false))
-            true
+            resetClusterTbtState()
+            val ok = ClusterFlyMcu.sendNavCleanup()
+            DiagLog.i(ClusterFlyLog.TAG, ClusterFlyLog.mcu1899(false, ok))
+            DiagLog.i(ClusterFlyLog.TAG, ClusterFlyLog.mcu1900(false, ok))
+            restoreClusterAlbumIfHidden()
+            FlyTrace.captureProtocol("nav-off-300", 300L)
+            ok
         }
 
         FlyCommand.FLY_LEFT, FlyCommand.FLY_RIGHT -> {
             val open = command == FlyCommand.FLY_LEFT
-            // Extra writes 1885 itself: only its ThreeFingerReceiver is allowed to lift the map page.
-            // Snapshot logcat before sending the broadcast so Extra's receiver cannot race ahead of it.
-            pendingFlyTraceBefore = FlyTrace.snapshot()
-            try {
-                sendBroadcast(
-                    Intent(ClusterFlySequencer.ACTION_THREE_FINGER)
-                        .setClassName(
-                            ClusterFlySequencer.PACKAGE_EXTRASERVICE,
-                            ClusterFlySequencer.RECEIVER_THREE_FINGER,
-                        )
-                        .putExtra(
-                            ClusterFlySequencer.EXTRA_DIRECTION,
-                            if (open) ClusterFlySequencer.DIRECTION_LEFT else ClusterFlySequencer.DIRECTION_RIGHT,
-                        ),
-                )
-                DiagLog.i(ClusterFlyLog.TAG, ClusterFlyLog.pageBroadcast(open))
-                true
-            } catch (thrown: RuntimeException) {
-                pendingFlyTraceBefore = null
-                DiagLog.w(ClusterFlyLog.TAG, "fly.broadcast page failed ${thrown.javaClass.simpleName}")
-                false
+            val ok = ClusterFlyMcu.send1885(open)
+            DiagLog.i(ClusterFlyLog.TAG, ClusterFlyLog.mcu1885(open, ok))
+            if (open) {
+                FlyTrace.captureProtocol("left-500", 500L)
+                FlyTrace.captureProtocol("left-1800", 1_800L)
+            } else {
+                FlyTrace.captureProtocol("right-500", 500L)
             }
+            ok
         }
     }
 
@@ -3406,6 +3495,7 @@ class CarPlayHostActivity : ComponentActivity() {
         const val FLY_WARNING_MILLIS = 2_000L
         /** The window is torn down even if the decoder never acknowledges the restore. */
         const val FLY_TEARDOWN_FALLBACK_MILLIS = 1_000L
+        const val FLY_TBT_MIN_INTERVAL_MS = 1_000L
         val FLY_WARNING_BACKGROUND = 0xCC000000.toInt()
         const val LOG_RETENTION_MILLIS = 5 * 60_000L
         const val DISPLAY_CHANGE_DEBOUNCE_MILLIS = 500L

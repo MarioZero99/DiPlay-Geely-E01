@@ -44,6 +44,10 @@ object ClusterFlyLog {
     fun broadcast(on: Boolean): String =
         "fly.broadcast nav ${if (on) "on" else "off"} sent"
 
+    /** IPKServer AlbumShowBroadcast (`isShow=false` before 1885 open, `isShow=true` on restore). */
+    fun album(shown: Boolean): String =
+        "fly.broadcast album ${if (shown) "show" else "hide"} sent"
+
     /** The three-finger broadcast that asks Extra to write 1885. */
     fun pageBroadcast(open: Boolean): String =
         "fly.broadcast page ${if (open) "left" else "right"} sent"

@@ -28,7 +28,10 @@ import java.util.concurrent.CountDownLatch
  * the frames the decoder keeps producing, and the decoder's output queue then fills and the centre
  * screen stops.
  */
-internal class FlyTextureMirror(private val log: (String) -> Unit) {
+internal class FlyTextureMirror(
+    clusterCrop: FlyClusterCrop = FlyClusterCrop.MAP_FOCUS,
+    private val log: (String) -> Unit,
+) {
     private val mutex = Any()
     private val ready = CountDownLatch(1)
     private var handler: Handler? = null
@@ -65,8 +68,19 @@ internal class FlyTextureMirror(private val log: (String) -> Unit) {
         floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f),
     )
     private val quadTexCoords: FloatBuffer = directFloats(
-        floatArrayOf(0f, 0f, 1f, 0f, 0f, 1f, 1f, 1f),
+        FlyClusterCrop.FULL.toTexCoords(),
     )
+    private val clusterTexCoords: FloatBuffer = directFloats(
+        clusterCrop.toTexCoords(),
+    )
+
+    @Volatile
+    private var pendingClusterCrop: FlyClusterCrop? = null
+
+    /** Updates Display 1's crop/zoom immediately on the next frame with zero decoder restart. */
+    fun updateCrop(crop: FlyClusterCrop) {
+        pendingClusterCrop = crop
+    }
 
     private val thread = Thread(::runGl, "cluster-fly-mirror").apply {
         isDaemon = true
@@ -246,14 +260,21 @@ internal class FlyTextureMirror(private val log: (String) -> Unit) {
         texture.updateTexImage()
         texture.getTransformMatrix(texMatrix)
         if (centerCurrent) {
-            draw(centerWidth, centerHeight)
+            draw(centerWidth, centerHeight, quadTexCoords)
             EGL14.eglSwapBuffers(eglDisplay, centerWindow)
         }
         if (!EGL14.eglMakeCurrent(eglDisplay, clusterWindow, clusterWindow, eglContext)) {
             countFrameFailure()
             return
         }
-        draw(clusterWidth, clusterHeight)
+        val nextCrop = pendingClusterCrop
+        if (nextCrop != null) {
+            pendingClusterCrop = null
+            clusterTexCoords.position(0)
+            clusterTexCoords.put(nextCrop.toTexCoords())
+            clusterTexCoords.position(0)
+        }
+        draw(clusterWidth, clusterHeight, clusterTexCoords)
         val shown = EGL14.eglSwapBuffers(eglDisplay, clusterWindow)
         if (shown) {
             frameFailures = 0
@@ -283,7 +304,7 @@ internal class FlyTextureMirror(private val log: (String) -> Unit) {
         onBroken?.invoke()
     }
 
-    private fun draw(width: Int, height: Int) {
+    private fun draw(width: Int, height: Int, texCoords: FloatBuffer) {
         if (width <= 0 || height <= 0) return
         GLES20.glViewport(0, 0, width, height)
         GLES20.glClearColor(0f, 0f, 0f, 1f)
@@ -292,9 +313,9 @@ internal class FlyTextureMirror(private val log: (String) -> Unit) {
         quadPositions.position(0)
         GLES20.glEnableVertexAttribArray(positionAttr)
         GLES20.glVertexAttribPointer(positionAttr, 2, GLES20.GL_FLOAT, false, 0, quadPositions)
-        quadTexCoords.position(0)
+        texCoords.position(0)
         GLES20.glEnableVertexAttribArray(texCoordAttr)
-        GLES20.glVertexAttribPointer(texCoordAttr, 2, GLES20.GL_FLOAT, false, 0, quadTexCoords)
+        GLES20.glVertexAttribPointer(texCoordAttr, 2, GLES20.GL_FLOAT, false, 0, texCoords)
         GLES20.glUniformMatrix4fv(texMatrixUniform, 1, false, texMatrix, 0)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, textureId)

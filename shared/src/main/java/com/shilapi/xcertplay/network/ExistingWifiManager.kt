@@ -60,9 +60,10 @@ internal fun bringUpStation(
  * Attaches to a Wi-Fi network the head unit is already on.
  *
  * The other three backends make an access point and hand its credentials to the phone. This one makes
- * no network at all: the driver joins an existing one — an Android phone's hotspot, a router, or the
- * iPhone's own personal hotspot — in the car's own Wi-Fi settings, and the iPhone is put on that same
- * network. Nothing here joins a network or changes routing: it reads what the platform already has
+ * no network at all: the driver joins an existing one — an Android phone's hotspot, a router, or
+ * portable Wi-Fi (not the same iPhone's personal hotspot, which iOS cannot run alongside wireless
+ * CarPlay) — in the car's own Wi-Fi settings, and the iPhone is put on that same network. Nothing
+ * here joins a network or changes routing: it reads what the platform already has
  * and hands that to the session. It does switch the station radio on when it is off, because that is
  * the state releasing the car's hotspot leaves behind and a radio that is off cannot be read at all.
  *

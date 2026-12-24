@@ -3,12 +3,6 @@ package com.shilapi.xcertplay.instrument.fly
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
-/**
- * The order the factory expects, not the order that looks natural.
- *
- * Navigation must be on before the swipe and must stay on until after the opposite swipe; closing in
- * the other order is dropped, and the cluster is left showing the layer with nothing behind it.
- */
 class ClusterFlySequencerTest {
 
     private fun openConditions(
@@ -28,39 +22,35 @@ class ClusterFlySequencerTest {
     )
 
     @Test
-    fun `open arms the cluster before the left swipe`() {
+    fun `open sets navigation flag then triggers 1885 left after short broadcast gap`() {
         val steps = ClusterFlySequencer.open(1_000L, openConditions())
         assertEquals(
             listOf(
                 FlyStep(FlyCommand.NAV_ON, 1_000L),
-                FlyStep(FlyCommand.NAV_MODE_ON, 1_000L),
-                FlyStep(FlyCommand.NAV_FRONT, 2_000L),
-                FlyStep(FlyCommand.FLY_LEFT, 3_000L),
+                FlyStep(FlyCommand.FLY_LEFT, 2_000L),
             ),
             steps,
         )
-        // The broadcast and the 1900 share the opening instant; the two MCUs that follow are each
-        // one full gap after the previous one.
-        assertEquals(steps[0].sendAtMillis, steps[1].sendAtMillis)
-        assertEquals(1_000L, steps[2].sendAtMillis - steps[1].sendAtMillis)
-        assertEquals(1_000L, steps[3].sendAtMillis - steps[2].sendAtMillis)
+        assertEquals(ClusterFlySequencer.NAV_TO_FLY_DELAY_MILLIS, steps[1].sendAtMillis - steps[0].sendAtMillis)
     }
 
     @Test
-    fun `close keeps navigation until after the right swipe`() {
+    fun `close sends 1885 right while navigation is still armed then clears navigation flag`() {
         val steps = ClusterFlySequencer.close(5_000L, openConditions(millisSinceLastClusterCommand = 5_000))
         assertEquals(
             listOf(
                 FlyStep(FlyCommand.FLY_RIGHT, 5_000L),
-                FlyStep(FlyCommand.NAV_MODE_OFF, 6_000L),
                 FlyStep(FlyCommand.NAV_OFF, 6_000L),
-                FlyStep(FlyCommand.NAV_BACK, 7_000L),
             ),
             steps,
         )
-        assertEquals(steps[1].sendAtMillis, steps[2].sendAtMillis)
-        assertEquals(1_000L, steps[2].sendAtMillis - steps[0].sendAtMillis)
-        assertEquals(1_000L, steps[3].sendAtMillis - steps[2].sendAtMillis)
+        assertEquals(ClusterFlySequencer.MCU_GAP_MILLIS, steps[1].sendAtMillis - steps[0].sendAtMillis)
+    }
+
+    @Test
+    fun `nav state uses 10 and 12 to avoid triggering 1900`() {
+        assertEquals(10, ClusterFlySequencer.STATE_NAV_ON)
+        assertEquals(12, ClusterFlySequencer.STATE_NAV_OFF)
     }
 
     @Test

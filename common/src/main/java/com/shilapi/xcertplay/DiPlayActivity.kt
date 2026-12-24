@@ -1362,8 +1362,55 @@ class DiPlayActivity : ComponentActivity() {
 
     private fun displayCards(columns: CardColumns) {
         displayPerformanceCard(columns)
+        clusterCropCard(columns)
         clusterMediaMetadataCard(columns)
         audioRoutingCard(columns)
+    }
+
+    private fun clusterCropCard(columns: CardColumns) {
+        columns.card(R.string.cluster_crop_title, R.drawable.ic_dp_display) { card ->
+            card.addView(label(getString(R.string.cluster_crop_description), 14, MUTED).apply {
+                setPadding(0, 0, 0, dp(14))
+            })
+            val current = AirPlayPersistence.loadClusterCropSettings(this)
+            val zoomText = String.format(java.util.Locale.US, "%.2f×", current.zoomPercent / 100f)
+            card.addView(
+                label(
+                    getString(
+                        R.string.cluster_crop_overlay_status,
+                        zoomText,
+                        current.centerUPercent,
+                        current.centerVPercent,
+                    ),
+                    15,
+                    TEXT,
+                    true,
+                ).apply { setPadding(0, 0, 0, dp(12)) },
+            )
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = android.view.Gravity.CENTER_VERTICAL
+            }
+            row.addView(button(getString(R.string.cluster_crop_open_in_carplay), true) {
+                com.shilapi.xcertplay.instrument.fly.FlyLiveCrop.requestEditor()
+                if (CarPlayBackgroundSession.hasSession()) {
+                    startActivity(
+                        android.content.Intent(this, CarPlayHostActivity::class.java)
+                            .addFlags(android.content.Intent.FLAG_ACTIVITY_REORDER_TO_FRONT),
+                    )
+                } else {
+                    toast(getString(R.string.cluster_crop_armed_hint))
+                }
+            })
+            row.addView(android.view.View(this), LinearLayout.LayoutParams(dp(12), 1))
+            row.addView(button(getString(R.string.cluster_crop_preset_map), false) {
+                val preset = com.shilapi.xcertplay.instrument.fly.FlyClusterCropSettings.MAP_FOCUS
+                AirPlayPersistence.saveClusterCropSettings(this, preset)
+                com.shilapi.xcertplay.instrument.fly.FlyLiveCrop.apply(preset.toCrop())
+                toast(getString(R.string.cluster_crop_preset_map))
+            })
+            card.addView(row)
+        }
     }
 
     private fun clusterMediaMetadataCard(columns: CardColumns) {
