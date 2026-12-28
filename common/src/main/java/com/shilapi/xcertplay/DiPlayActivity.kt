@@ -785,6 +785,8 @@ class DiPlayActivity : ComponentActivity() {
                 val columns = CardColumns(col)
                 bucket(columns, R.string.display_and_audio, R.string.display_and_audio_hint, R.string.apply_reconnects_carplay_for_size_resolution_music_buffer)
                 displayPerformanceCard(columns)
+                clusterCropCard(columns)
+                clusterMediaMetadataCard(columns)
             },
             buildGovernanceSection = { col ->
                 val columns = CardColumns(col)
@@ -1331,6 +1333,19 @@ class DiPlayActivity : ComponentActivity() {
                     true,
                 ).apply { setPadding(0, 0, 0, dp(12)) },
             )
+            val zoomRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = android.view.Gravity.CENTER_VERTICAL
+            }
+            zoomRow.addView(button(getString(R.string.cluster_crop_zoom_out), false) {
+                nudgeClusterZoom(-com.shilapi.xcertplay.instrument.fly.FlyClusterCropSettings.ZOOM_STEP_PERCENT)
+            })
+            zoomRow.addView(android.view.View(this), LinearLayout.LayoutParams(dp(12), 1))
+            zoomRow.addView(button(getString(R.string.cluster_crop_zoom_in), false) {
+                nudgeClusterZoom(com.shilapi.xcertplay.instrument.fly.FlyClusterCropSettings.ZOOM_STEP_PERCENT)
+            })
+            card.addView(zoomRow)
+            card.addView(space(12))
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = android.view.Gravity.CENTER_VERTICAL
@@ -1348,13 +1363,23 @@ class DiPlayActivity : ComponentActivity() {
             })
             row.addView(android.view.View(this), LinearLayout.LayoutParams(dp(12), 1))
             row.addView(button(getString(R.string.cluster_crop_preset_map), false) {
-                val preset = com.shilapi.xcertplay.instrument.fly.FlyClusterCropSettings.MAP_FOCUS
-                AirPlayPersistence.saveClusterCropSettings(this, preset)
-                com.shilapi.xcertplay.instrument.fly.FlyLiveCrop.apply(preset.toCrop())
+                applyClusterCrop(com.shilapi.xcertplay.instrument.fly.FlyClusterCropSettings.MAP_FOCUS)
                 toast(getString(R.string.cluster_crop_preset_map))
             })
             card.addView(row)
         }
+    }
+
+    private fun applyClusterCrop(settings: com.shilapi.xcertplay.instrument.fly.FlyClusterCropSettings) {
+        val safe = settings.sanitized()
+        AirPlayPersistence.saveClusterCropSettings(this, safe)
+        com.shilapi.xcertplay.instrument.fly.FlyLiveCrop.apply(safe.toCrop())
+        render()
+    }
+
+    private fun nudgeClusterZoom(deltaPercent: Int) {
+        val current = AirPlayPersistence.loadClusterCropSettings(this)
+        applyClusterCrop(current.copy(zoomPercent = current.zoomPercent + deltaPercent))
     }
 
     private fun clusterMediaMetadataCard(columns: CardColumns) {

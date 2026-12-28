@@ -546,6 +546,8 @@
     <string name="cluster_crop_title">Cluster Map Crop &amp; Zoom</string>
     <string name="cluster_crop_description">Fine-tune the single-stream region mirrored onto the instrument cluster. Updates live without reconnecting.</string>
     <string name="cluster_crop_zoom">Zoom</string>
+    <string name="cluster_crop_zoom_out">Zoom out</string>
+    <string name="cluster_crop_zoom_in">Zoom in</string>
     <string name="cluster_crop_horizontal">Horizontal (Left / Right)</string>
     <string name="cluster_crop_vertical">Vertical (Down / Up)</string>
     <string name="cluster_crop_left">Left</string>

@@ -544,6 +544,8 @@
     <string name="cluster_crop_title">仪表画面裁剪与放大微调</string>
     <string name="cluster_crop_description">微调单流镜像到仪表的地图区域与缩放倍率，实时生效，无需重连 CarPlay。</string>
     <string name="cluster_crop_zoom">放大倍率</string>
+    <string name="cluster_crop_zoom_out">缩小</string>
+    <string name="cluster_crop_zoom_in">放大</string>
     <string name="cluster_crop_horizontal">左右位置</string>
     <string name="cluster_crop_vertical">上下位置</string>
     <string name="cluster_crop_left">左</string>

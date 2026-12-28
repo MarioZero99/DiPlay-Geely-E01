@@ -548,4 +548,23 @@ class SettingsPagesUiTest {
         org.junit.Assert.assertNotNull(contentView)
         assertTrue(texts(activity).any { it.contains("Audio routing") || it.contains("Navigation stream type") })
     }
+
+    @Test fun theDisplayTabShowsClusterCropControls() {
+        val intent = Intent(RuntimeEnvironment.getApplication(), DiPlayActivity::class.java)
+            .putExtra("page", "settings")
+            .putExtra(DiPlayActivity.EXTRA_SETTINGS_TAB, "display")
+        val activity = Robolectric.buildActivity(DiPlayActivity::class.java, intent).setup().get()
+        val shown = texts(activity)
+        assertTrue("crop card is on the display tab", "Cluster Map Crop & Zoom" in shown)
+        assertTrue(shown.any { it == "Zoom out" })
+        assertTrue(shown.any { it == "Zoom in" })
+        assertTrue("Default Map" in shown)
+        val zoomOut = views<Button>(activity).first { it.text?.toString() == "Zoom out" }
+        zoomOut.performClick()
+        val after = texts(activity)
+        assertTrue(
+            "the status line follows the stored zoom",
+            after.any { it.startsWith("Mirror 1.45×") || it.startsWith("Mirror 1.35×") },
+        )
+    }
 }
