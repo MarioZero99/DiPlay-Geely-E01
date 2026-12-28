@@ -57,11 +57,16 @@ internal class FlyTextureMirror(
     private var clusterHeight = 0
     private var onFrame: (() -> Unit)? = null
     private var onBroken: (() -> Unit)? = null
-    private var frameFailures = 0
-    private var brokenReported = false
     private var frameLogged = false
     private var lastSlowLogMs = 0L
-    private var framePending = false
+    private val frameGate = FlyMirrorFrameGate()
+    private val watchdog: Runnable = Runnable {
+        if (closing) return@Runnable
+        if (frameGate.shouldDrawAgain()) {
+            handler?.post { drawFrame() }
+        }
+        handler?.postDelayed(watchdog, FlyMirrorFrameGate.WATCHDOG_MS)
+    }
     private val texMatrix = FloatArray(16)
 
     private val quadPositions: FloatBuffer = directFloats(
@@ -221,6 +226,7 @@ internal class FlyTextureMirror(
         val texture = SurfaceTexture(textureId)
         texture.setDefaultBufferSize(FRAME_WIDTH, FRAME_HEIGHT)
         texture.setOnFrameAvailableListener({ onFrameAvailable() }, handler)
+        handler?.postDelayed(watchdog, FlyMirrorFrameGate.WATCHDOG_MS)
         surfaceTexture = texture
         this.onFrame = onFrame
         this.onBroken = onBroken
@@ -234,14 +240,29 @@ internal class FlyTextureMirror(
 
     private fun onFrameAvailable() {
         if (closing) return
-        if (framePending) return
-        framePending = true
-        handler?.post { drawFrame() }
+        if (frameGate.onFrameArrived()) {
+            handler?.post { drawFrame() }
+        }
     }
 
     private fun drawFrame() {
-        framePending = false
+        frameGate.beginDraw()
         if (closing) return
+        try {
+            drawFrameBody()
+        } catch (error: Throwable) {
+            log("fly.display frame failed ${error.javaClass.simpleName}: ${error.message}")
+            if (frameGate.noteFault()) {
+                onBroken?.invoke()
+            }
+        } finally {
+            if (!closing && frameGate.shouldDrawAgain()) {
+                handler?.post { drawFrame() }
+            }
+        }
+    }
+
+    private fun drawFrameBody() {
         val eglDisplay = display ?: return
         val eglContext = context ?: return
         val centerWindow = centerEgl ?: return
@@ -252,36 +273,52 @@ internal class FlyTextureMirror(
         if (!centerCurrent &&
             !EGL14.eglMakeCurrent(eglDisplay, clusterWindow, clusterWindow, eglContext)
         ) {
-            countFrameFailure()
+            if (frameGate.noteFault()) {
+                onBroken?.invoke()
+            }
             return
         }
         // The frame is consumed even when only the cluster window is current: an unconsumed
         // texture fills the decoder's output queue and stops the centre picture with it.
         texture.updateTexImage()
+        frameGate.noteConsumedOne()
         texture.getTransformMatrix(texMatrix)
+        var failed = false
         if (centerCurrent) {
             draw(centerWidth, centerHeight, quadTexCoords)
-            EGL14.eglSwapBuffers(eglDisplay, centerWindow)
+            val centerShown = EGL14.eglSwapBuffers(eglDisplay, centerWindow)
+            if (!centerShown) failed = true
         }
-        if (!EGL14.eglMakeCurrent(eglDisplay, clusterWindow, clusterWindow, eglContext)) {
-            countFrameFailure()
-            return
+        val cropPending = pendingClusterCrop != null
+        var clusterShown = false
+        if (frameGate.shouldDrawCluster(android.os.SystemClock.uptimeMillis(), cropPending)) {
+            if (!EGL14.eglMakeCurrent(eglDisplay, clusterWindow, clusterWindow, eglContext)) {
+                failed = true
+            } else {
+                val nextCrop = pendingClusterCrop
+                if (nextCrop != null) {
+                    pendingClusterCrop = null
+                    clusterTexCoords.position(0)
+                    clusterTexCoords.put(nextCrop.toTexCoords())
+                    clusterTexCoords.position(0)
+                }
+                draw(clusterWidth, clusterHeight, clusterTexCoords)
+                clusterShown = EGL14.eglSwapBuffers(eglDisplay, clusterWindow)
+                if (clusterShown) {
+                    frameGate.noteClusterDrawn(android.os.SystemClock.uptimeMillis())
+                } else {
+                    failed = true
+                }
+            }
         }
-        val nextCrop = pendingClusterCrop
-        if (nextCrop != null) {
-            pendingClusterCrop = null
-            clusterTexCoords.position(0)
-            clusterTexCoords.put(nextCrop.toTexCoords())
-            clusterTexCoords.position(0)
-        }
-        draw(clusterWidth, clusterHeight, clusterTexCoords)
-        val shown = EGL14.eglSwapBuffers(eglDisplay, clusterWindow)
-        if (shown) {
-            frameFailures = 0
+        if (failed) {
+            if (frameGate.noteFault()) {
+                onBroken?.invoke()
+            }
         } else {
-            countFrameFailure()
+            frameGate.noteSuccess()
         }
-        if (!frameLogged && shown) {
+        if (!frameLogged && clusterShown) {
             frameLogged = true
             log(FlyMirrorLog.frame())
             onFrame?.invoke()
@@ -294,14 +331,6 @@ internal class FlyTextureMirror(
                 log("fly.display paint slow $spentMs")
             }
         }
-    }
-
-    /** Three frames in a row with no usable window mean the mirror is gone, not that one frame was. */
-    private fun countFrameFailure() {
-        frameFailures++
-        if (frameFailures < MAX_FRAME_FAILURES || brokenReported) return
-        brokenReported = true
-        onBroken?.invoke()
     }
 
     private fun draw(width: Int, height: Int, texCoords: FloatBuffer) {
@@ -395,6 +424,7 @@ internal class FlyTextureMirror(
 
     /** Destroys everything this open built. Safe on a half-built open, and safe twice. */
     private fun releaseGl() {
+        handler?.removeCallbacks(watchdog)
         val eglDisplay = display
         val eglContext = context
         if (eglDisplay != null) {
@@ -437,7 +467,6 @@ internal class FlyTextureMirror(
         const val SLOW_MS = 32L
         const val SLOW_LOG_GAP_MS = 5_000L
         const val CLOSE_JOIN_MS = 2_000L
-        const val MAX_FRAME_FAILURES = 3
 
         fun directFloats(values: FloatArray): FloatBuffer =
             ByteBuffer.allocateDirect(values.size * 4).order(ByteOrder.nativeOrder())
