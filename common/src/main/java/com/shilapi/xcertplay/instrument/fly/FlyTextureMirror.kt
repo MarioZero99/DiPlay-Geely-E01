@@ -289,7 +289,9 @@ internal class FlyTextureMirror(
         texture.updateTexImage()
         frameGate.noteConsumedOne()
         texture.getTransformMatrix(texMatrix)
-        var failed = false
+        // Centre context is the picture the driver is looking at. A frame that only reached the
+        // cluster window, or reached neither, still counts toward tearing the mirror down.
+        var failed = !centerCurrent
         if (centerCurrent) {
             draw(centerWidth, centerHeight, quadTexCoords)
             val centerShown = EGL14.eglSwapBuffers(eglDisplay, centerWindow)

@@ -49,10 +49,12 @@ internal class FlyMirrorFrameGate(
 
     fun noteFault(): Boolean {
         faults++
-        // A failed attempt did not consume its frame; retrying it in a tight loop would turn one
-        // bad frame into three faults. Drop the backlog until the next frame arrives.
+        // Keep retrying a stuck frame until the limit. Clearing the backlog on the first miss
+        // leaves the buffer queued and no callback ever comes, so recovery never runs.
+        // Stop only once the mirror is being torn down, otherwise the retries spin forever.
+        if (faults < faultLimit) return false
         waiting = 0
-        if (faults < faultLimit || broken) return false
+        if (broken) return false
         broken = true
         return true
     }
