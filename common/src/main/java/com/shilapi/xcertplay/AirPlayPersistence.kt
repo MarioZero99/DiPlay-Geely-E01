@@ -85,6 +85,7 @@ object AirPlayPersistence {
     private const val KEY_CLUSTER_CROP_ZOOM_PERCENT = "cluster_crop_zoom_percent"
     private const val KEY_CLUSTER_CROP_CENTER_U_PERCENT = "cluster_crop_center_u_percent"
     private const val KEY_CLUSTER_CROP_CENTER_V_PERCENT = "cluster_crop_center_v_percent"
+    private const val KEY_CLUSTER_CROP_ZOOM_MIGRATED = "cluster_crop_zoom_v140_migrated"
     private const val KEY_AUTO_START_ON_BOOT = "auto_start_on_boot"
     private const val KEY_AUTO_CAR_HOTSPOT = "auto_car_hotspot"
     private const val KEY_APP_SKIN = "app_skin"
@@ -708,6 +709,21 @@ object AirPlayPersistence {
     /** Single-stream Display 1 crop/zoom settings used by `FlyTextureMirror`. */
     fun loadClusterCropSettings(context: Context): FlyClusterCropSettings {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        if (prefs.contains(KEY_CLUSTER_CROP_ZOOM_PERCENT) &&
+            !prefs.getBoolean(KEY_CLUSTER_CROP_ZOOM_MIGRATED, false)
+        ) {
+            val zoom = prefs.getInt(KEY_CLUSTER_CROP_ZOOM_PERCENT, FlyClusterCropSettings.DEFAULT_ZOOM_PERCENT)
+            val centerU = prefs.getInt(KEY_CLUSTER_CROP_CENTER_U_PERCENT, FlyClusterCropSettings.DEFAULT_CENTER_U_PERCENT)
+            val centerV = prefs.getInt(KEY_CLUSTER_CROP_CENTER_V_PERCENT, FlyClusterCropSettings.DEFAULT_CENTER_V_PERCENT)
+            val editor = prefs.edit().putBoolean(KEY_CLUSTER_CROP_ZOOM_MIGRATED, true)
+            if (zoom == FlyClusterCropSettings.LEGACY_DEFAULT_ZOOM_PERCENT &&
+                centerU == FlyClusterCropSettings.DEFAULT_CENTER_U_PERCENT &&
+                centerV == FlyClusterCropSettings.DEFAULT_CENTER_V_PERCENT
+            ) {
+                editor.putInt(KEY_CLUSTER_CROP_ZOOM_PERCENT, FlyClusterCropSettings.DEFAULT_ZOOM_PERCENT)
+            }
+            editor.apply()
+        }
         return FlyClusterCropSettings(
             zoomPercent = prefs.getInt(
                 KEY_CLUSTER_CROP_ZOOM_PERCENT,

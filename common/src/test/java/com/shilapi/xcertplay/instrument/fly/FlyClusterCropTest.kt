@@ -56,4 +56,12 @@ class FlyClusterCropTest {
     fun fullFramePresetProducesUnitQuad() {
         assertEquals(FlyClusterCrop.FULL, FlyClusterCropSettings.FULL_FRAME.toCrop())
     }
+
+    @Test
+    fun mapFocusDefaultZoomIs140() {
+        assertEquals(140, FlyClusterCropSettings.DEFAULT_ZOOM_PERCENT)
+        assertEquals(140, FlyClusterCropSettings.MAP_FOCUS.zoomPercent)
+        val crop = FlyClusterCrop.MAP_FOCUS
+        assertEquals(crop.u1 - crop.u0, 1f / 1.40f, 1e-4f)
+    }
 }

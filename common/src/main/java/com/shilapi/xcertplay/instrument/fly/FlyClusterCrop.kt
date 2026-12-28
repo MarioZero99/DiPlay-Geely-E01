@@ -56,7 +56,8 @@ data class FlyClusterCropSettings(
         const val MIN_ZOOM_PERCENT = 100
         const val MAX_ZOOM_PERCENT = 250
         const val ZOOM_STEP_PERCENT = 5
-        const val DEFAULT_ZOOM_PERCENT = 150
+        const val DEFAULT_ZOOM_PERCENT = 140
+        const val LEGACY_DEFAULT_ZOOM_PERCENT = 150
 
         const val MIN_CENTER_PERCENT = 0
         const val MAX_CENTER_PERCENT = 100
