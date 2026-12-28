@@ -562,7 +562,6 @@ class DiPlayActivity : ComponentActivity() {
         when (page) {
             "display" -> displaySettings(CardColumns(content))
             "system" -> systemSettings(CardColumns(content))
-            "settings" -> settings(content)
             "about" -> about(content)
             PAGE_FIRMWARE -> if (ExperimentalFeatures.enabled) firmwareProgress(content) else Unit
             else -> Unit
@@ -954,61 +953,6 @@ class DiPlayActivity : ComponentActivity() {
             AirPlayPersistence.saveLocationReportingEnabled(this, false)
         }
         render()
-    }
-
-    /**
-     * Every setting there is, on the page the driver reaches by tapping the gear.
-     *
-     * It used to be a hub of four entry cards, each opening a page of its own, on the argument that the
-     * two connection methods ask different things of the driver and the rest of the settings have
-     * nothing to do with either. What that cost is the reason it is one page again: a setting the driver
-     * came here for is now behind a guess about which bucket it was put in, and the head unit is wide
-     * enough to show the cards together -- see [CardColumns]. The wireless and wired buckets are only
-     * buckets: they were pages of their own as well, which is what a connect that found something
-     * missing used to move the driver onto, and what made "which settings page am I on" a question.
-     *
-     * The four buckets keep their own headings, so the order below is the order the pages had: the two
-     * connection steps first, then everything else.
-     */
-    private fun settings(content: LinearLayout) {
-        val columns = CardColumns(content)
-        columns.line(label(getString(R.string.your_drive_your_way), 34, TEXT, true))
-        columns.line(label(getString(R.string.settings_hint), 17, MUTED).apply { setPadding(0, dp(8), 0, dp(8)) })
-        columns.line(supportedConnectionLabel().apply { setPadding(0, 0, 0, dp(8)) })
-        if (!hasWirelessRadio()) {
-            columns.line(
-                label(getString(R.string.this_head_unit_is_not_supported_for_wireless_carplay), 16, WARNING)
-                    .apply { setPadding(0, 0, 0, dp(8)) },
-            )
-        }
-        // One readiness for the whole page, read once so the cards and the connect step cannot disagree.
-        val readiness = pageState().readiness
-        // A notice is not "not ready": this card exists for the attempt that was refused, so it
-        // appears only while something actually blocks. The lines a notice carries are on the
-        // connection card, with the controls they belong to.
-        if (wirelessBlocked && readiness.blocking.isNotEmpty()) gapsCard(columns.raw(), readiness)
-
-        bucket(columns, R.string.wireless_settings, R.string.set_up_once_your_details_stay_saved_for_the_next_drive_cha)
-        wirelessCards(columns, readiness)
-
-        // The heading and its hint are drawn wherever the bucket is, exactly as on the bucket's own
-        // route: what is conditional is the card, and [wiredCards] is where that is decided.
-        bucket(columns, R.string.wired_settings, R.string.wired_settings_hint)
-        wiredCards(columns)
-
-        bucket(columns, R.string.display_and_audio, R.string.display_and_audio_hint, R.string.apply_reconnects_carplay_for_size_resolution_music_buffer)
-        displayCards(columns)
-
-        bucket(columns, R.string.system_settings, R.string.system_settings_hint)
-        systemCards(columns)
-
-        // Last, and only in a package built with them. An official package has no bucket here rather
-        // than an empty one: whether the features are in the package is a fact about the package, and
-        // a heading over nothing would read as a fault.
-        if (ExperimentalFeatures.enabled) {
-            bucket(columns, R.string.experimental_features, R.string.experimental_features_hint)
-            experimentalCards(columns)
-        }
     }
 
     /** A bucket's heading and hints, one size below the page's own title, since the page holds four. */
