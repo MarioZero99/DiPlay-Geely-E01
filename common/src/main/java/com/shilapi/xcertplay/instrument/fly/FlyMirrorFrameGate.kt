@@ -49,9 +49,16 @@ internal class FlyMirrorFrameGate(
 
     fun noteFault(): Boolean {
         faults++
+        // A failed attempt did not consume its frame; retrying it in a tight loop would turn one
+        // bad frame into three faults. Drop the backlog until the next frame arrives.
+        waiting = 0
         if (faults < faultLimit || broken) return false
         broken = true
         return true
+    }
+
+    fun noteAborted() {
+        waiting = 0
     }
 
     fun noteSuccess() {

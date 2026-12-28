@@ -1,6 +1,7 @@
 package com.shilapi.xcertplay
 
 import android.content.Context
+import com.shilapi.xcertplay.instrument.fly.FlyClusterCropSettings
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -53,5 +54,15 @@ class ClusterCropPersistenceTest {
         assertEquals(160, loaded.zoomPercent)
         assertEquals(40, loaded.centerUPercent)
         assertTrue(prefs.getBoolean("cluster_crop_zoom_v140_migrated", false))
+    }
+
+    @Test fun aCropSavedByTheNewVersionIsNotMigratedLater() {
+        prefs.edit().clear().commit()
+        AirPlayPersistence.saveClusterCropSettings(
+            context,
+            FlyClusterCropSettings(zoomPercent = 150, centerUPercent = 35, centerVPercent = 50),
+        )
+        val loaded = AirPlayPersistence.loadClusterCropSettings(context)
+        assertEquals(150, loaded.zoomPercent)
     }
 }

@@ -746,6 +746,8 @@ object AirPlayPersistence {
             .putInt(KEY_CLUSTER_CROP_ZOOM_PERCENT, safe.zoomPercent)
             .putInt(KEY_CLUSTER_CROP_CENTER_U_PERCENT, safe.centerUPercent)
             .putInt(KEY_CLUSTER_CROP_CENTER_V_PERCENT, safe.centerVPercent)
+            // A crop saved by this version is the driver's choice, never the legacy default.
+            .putBoolean(KEY_CLUSTER_CROP_ZOOM_MIGRATED, true)
             .apply()
     }
 

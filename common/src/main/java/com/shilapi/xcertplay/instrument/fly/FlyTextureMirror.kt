@@ -263,11 +263,17 @@ internal class FlyTextureMirror(
     }
 
     private fun drawFrameBody() {
-        val eglDisplay = display ?: return
-        val eglContext = context ?: return
-        val centerWindow = centerEgl ?: return
-        val clusterWindow = clusterEgl ?: return
-        val texture = surfaceTexture ?: return
+        val eglDisplay = display
+        val eglContext = context
+        val centerWindow = centerEgl
+        val clusterWindow = clusterEgl
+        val texture = surfaceTexture
+        if (eglDisplay == null || eglContext == null || centerWindow == null ||
+            clusterWindow == null || texture == null
+        ) {
+            frameGate.noteAborted()
+            return
+        }
         val startedNs = System.nanoTime()
         val centerCurrent = EGL14.eglMakeCurrent(eglDisplay, centerWindow, centerWindow, eglContext)
         if (!centerCurrent &&

@@ -35,4 +35,17 @@ class FlyMirrorFrameGateTest {
         assertFalse(gate.noteFault())
         assertFalse("recovery is not requested again after it already fired", gate.noteFault())
     }
+
+    @Test fun aFailedAttemptDropsTheBacklogUntilTheNextFrameArrives() {
+        val gate = FlyMirrorFrameGate()
+        assertTrue(gate.onFrameArrived())
+        assertFalse(gate.onFrameArrived())
+        gate.beginDraw()
+        gate.noteFault()
+        assertFalse("a failed attempt waits for the next frame instead of spinning", gate.shouldDrawAgain())
+        assertTrue("the next arrival still gets drawn", gate.onFrameArrived())
+        gate.beginDraw()
+        gate.noteAborted()
+        assertFalse("an aborted attempt also drops the backlog", gate.shouldDrawAgain())
+    }
 }
