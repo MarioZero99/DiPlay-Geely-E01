@@ -65,4 +65,23 @@ class ClusterCropPersistenceTest {
         val loaded = AirPlayPersistence.loadClusterCropSettings(context)
         assertEquals(150, loaded.zoomPercent)
     }
+
+    @Test fun customWidthAndHeightRangePersistAcrossLoads() {
+        prefs.edit().clear().commit()
+        AirPlayPersistence.saveClusterCropSettings(
+            context,
+            FlyClusterCropSettings(
+                zoomPercent = 125,
+                centerUPercent = 42,
+                centerVPercent = 55,
+                widthPercent = 60,
+                heightPercent = 80,
+            ),
+        )
+        val loaded = AirPlayPersistence.loadClusterCropSettings(context)
+        assertEquals(60, loaded.widthPercent)
+        assertEquals(80, loaded.heightPercent)
+        assertEquals(42, loaded.centerUPercent)
+        assertEquals(55, loaded.centerVPercent)
+    }
 }

@@ -494,6 +494,8 @@ internal object CarPlayMediaKeys {
         private var instrumentBridge: XingruiInstrumentBridge? = null
         private data class ClusterLines(val line1: String?, val line2: String?)
         private var lastClusterLines: ClusterLines? = null
+        private var lastLoggedRawLyricSignature: String? = null
+        private var suppressedRawLyricLogs: Int = 0
 
         override fun onPlaybackChanged(playing: Boolean) {
             super.onPlaybackChanged(playing)
@@ -661,11 +663,18 @@ internal object CarPlayMediaKeys {
             val newLines = ClusterLines(filterResult.clusterLine1, filterResult.clusterLine2)
             val clusterChanged = newLines != lastClusterLines
             lastClusterLines = newLines
-            DiagLog.d(
-                TAG,
+            val rawLyricLine =
                 "cluster lyrics raw title=${info.title} artist=${info.artist} album=${info.album} " +
-                    "lyric=${filterResult.isLyric} line1=${filterResult.clusterLine1} line2=${filterResult.clusterLine2}",
-            )
+                    "lyric=${filterResult.isLyric} line1=${filterResult.clusterLine1} line2=${filterResult.clusterLine2}"
+            // Log-layer deduplication only; cluster metadata and lyrics dispatch above stay untouched.
+            if (rawLyricLine == lastLoggedRawLyricSignature) {
+                suppressedRawLyricLogs++
+            } else {
+                val suffix = if (suppressedRawLyricLogs > 0) " (suppressed=$suppressedRawLyricLogs)" else ""
+                suppressedRawLyricLogs = 0
+                lastLoggedRawLyricSignature = rawLyricLine
+                DiagLog.d(TAG, rawLyricLine + suffix)
+            }
 
             val previous = lastPublishedNowPlaying
             val isTrackChanged = previous != null && (previous.title != filteredInfo.title || previous.artist != filteredInfo.artist)

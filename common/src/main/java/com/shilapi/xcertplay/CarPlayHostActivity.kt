@@ -315,6 +315,7 @@ class CarPlayHostActivity : ComponentActivity() {
         manualHotspotBand = manualHotspotBand,
         manualHotspotChannel = manualHotspotChannel,
         manualHotspotSecurity = manualHotspotSecurity,
+        prefer5gHotspot = AirPlayPersistence.loadPrefer5gHotspot(this),
         existingWifiCredentials = existingWifiCredentials,
         wirelessAddressFamily = wirelessAddressFamilyGuess.family(wirelessHotspotMode),
         locationReportingEnabled = locationReportingEnabled,
@@ -888,6 +889,7 @@ class CarPlayHostActivity : ComponentActivity() {
         // And so does the bar's timer, but not the bar: it belongs to this window and is put away
         // with it rather than left waiting for a picture that may be gone.
         hideQuickHud()
+        clusterCropEditor?.visibility = View.GONE
         super.onStop()
     }
 
@@ -1024,6 +1026,7 @@ class CarPlayHostActivity : ComponentActivity() {
             onToggleNight = { toggleQuickHudNight() },
             onExit = { exitFromQuickHud() },
             onDismiss = { hideQuickHud() },
+            onClusterCrop = { openClusterCropFromQuickHud() },
             onSampleTelemetry = { callback ->
                 val isWired = !wirelessEnabled
                 val appContext = applicationContext
@@ -2110,6 +2113,7 @@ class CarPlayHostActivity : ComponentActivity() {
             videoWidth = videoWidth,
             videoHeight = videoHeight,
             preferSoftwareHevcDecoder = hevcSoftwareDecoderEnabled,
+            preferMtkLowLatencyDecode = AirPlayPersistence.loadMtkLowLatencyDecode(this),
             advancedAudioChannelMapping = advancedAudioChannelMapping,
             // Read per session: a stream-type change applies on the next connect, not only on app start.
             navigationStreamType = AirPlayPersistence.loadNavigationStreamType(this),
@@ -3104,6 +3108,15 @@ class CarPlayHostActivity : ComponentActivity() {
         appendLog("Quick bar: night mode=$darkMode")
     }
 
+    private fun openClusterCropFromQuickHud() {
+        hideQuickHud()
+        appendLog("Quick bar: cluster crop editor")
+        clusterCropEditor?.apply {
+            reloadFromPersistence()
+            visibility = View.VISIBLE
+        }
+    }
+
     /** Ends the app. The bar's own two-press arm is what keeps this from being a single mis-tap. */
     private fun exitFromQuickHud() {
         hideQuickHud()
@@ -3384,7 +3397,10 @@ class CarPlayHostActivity : ComponentActivity() {
         connectionPanel?.visibility = if (hasPicture) View.GONE else View.VISIBLE
         // The bar lives on the picture; when the picture goes (session ended, transport error) it
         // must not be left floating over the connection page that replaces it.
-        if (!hasPicture) hideQuickHud()
+        if (!hasPicture) {
+            hideQuickHud()
+            clusterCropEditor?.visibility = View.GONE
+        }
     }
 
     private fun appendLog(message: String) {

@@ -448,16 +448,18 @@ internal class XingruiInstrumentBridge(context: Context) {
         BTAudioGuard.ensureConnected(appContext)
         val mediaPath = coverUri?.takeIf { it.startsWith("http") }
             ?: XingruiClusterMediaFormatter.PLAYING_MEDIA_PATH
+        val captureIpkTrace = !usingInjectedService() && AirPlayPersistence.loadDebugLogsEnabled(appContext)
         // 每次真正调用 updateMedia 之前先 onSourceChanged。东软初始状态是 -101，没调用过就整包丢弃。
         val delivered = eachMediaService { label, service ->
             DiagLog.i(TAG, "Sending to $label (source=$sourceType, gen=$gen): $safeTitle - $safeArtist (playing=$isPlaying, cover=$coverUri)")
             service.onSourceChanged(sourceType)
             service.updateMedia(0, safeTitle, safeAlbum, safeArtist, mediaPath, sourceType)
             service.onAction(if (isPlaying) 1 else 2, sourceType)
-            DiagLog.i(TAG, "Binder returned from $label source=$sourceType. CAN result is the following IPK trace.")
+            val traceNote = if (captureIpkTrace) " CAN result is the following IPK trace." else ""
+            DiagLog.i(TAG, "Binder returned from $label source=$sourceType.$traceNote")
         }
         if (!delivered) return
-        if (!usingInjectedService()) {
+        if (captureIpkTrace) {
             IpkTrace.capture()
         }
         // 调用都成功之后才记账。记账前再看代数，并且和清屏加代数放在同一把锁里。

@@ -48,6 +48,8 @@ object AirPlayPersistence {
     private const val KEY_HEVC_ENABLED = "hevc_enabled"
     private const val KEY_DIRECT_SURFACE_VIEW = "direct_surface_view"
     private const val KEY_HEVC_SOFTWARE_DECODER = "hevc_software_decoder"
+    private const val KEY_MTK_LOW_LATENCY_DECODE = "mtk_low_latency_decode"
+    private const val KEY_PREFER_5G_HOTSPOT = "prefer_5g_hotspot"
     private const val KEY_ADVANCED_AUDIO_CHANNEL_MAPPING = "advanced_audio_channel_mapping"
     private const val KEY_NAVIGATION_STREAM_TYPE = "navigation_stream_type"
     private const val KEY_WIRELESS_ENABLED = "wireless_enabled"
@@ -85,6 +87,8 @@ object AirPlayPersistence {
     private const val KEY_CLUSTER_CROP_ZOOM_PERCENT = "cluster_crop_zoom_percent"
     private const val KEY_CLUSTER_CROP_CENTER_U_PERCENT = "cluster_crop_center_u_percent"
     private const val KEY_CLUSTER_CROP_CENTER_V_PERCENT = "cluster_crop_center_v_percent"
+    private const val KEY_CLUSTER_CROP_WIDTH_PERCENT = "cluster_crop_width_percent"
+    private const val KEY_CLUSTER_CROP_HEIGHT_PERCENT = "cluster_crop_height_percent"
     private const val KEY_CLUSTER_CROP_ZOOM_MIGRATED = "cluster_crop_zoom_v140_migrated"
     private const val KEY_AUTO_START_ON_BOOT = "auto_start_on_boot"
     private const val KEY_AUTO_CAR_HOTSPOT = "auto_car_hotspot"
@@ -154,6 +158,26 @@ object AirPlayPersistence {
     fun saveHevcSoftwareDecoderEnabled(context: Context, enabled: Boolean) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putBoolean(KEY_HEVC_SOFTWARE_DECODER, enabled)
+            .apply()
+    }
+
+    fun loadMtkLowLatencyDecode(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_MTK_LOW_LATENCY_DECODE, true)
+
+    fun saveMtkLowLatencyDecode(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_MTK_LOW_LATENCY_DECODE, enabled)
+            .apply()
+    }
+
+    fun loadPrefer5gHotspot(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_PREFER_5G_HOTSPOT, true)
+
+    fun savePrefer5gHotspot(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_PREFER_5G_HOTSPOT, enabled)
             .apply()
     }
 
@@ -737,6 +761,8 @@ object AirPlayPersistence {
                 KEY_CLUSTER_CROP_CENTER_V_PERCENT,
                 FlyClusterCropSettings.DEFAULT_CENTER_V_PERCENT,
             ),
+            widthPercent = prefs.getInt(KEY_CLUSTER_CROP_WIDTH_PERCENT, 0),
+            heightPercent = prefs.getInt(KEY_CLUSTER_CROP_HEIGHT_PERCENT, 0),
         ).sanitized()
     }
 
@@ -746,6 +772,8 @@ object AirPlayPersistence {
             .putInt(KEY_CLUSTER_CROP_ZOOM_PERCENT, safe.zoomPercent)
             .putInt(KEY_CLUSTER_CROP_CENTER_U_PERCENT, safe.centerUPercent)
             .putInt(KEY_CLUSTER_CROP_CENTER_V_PERCENT, safe.centerVPercent)
+            .putInt(KEY_CLUSTER_CROP_WIDTH_PERCENT, safe.widthPercent)
+            .putInt(KEY_CLUSTER_CROP_HEIGHT_PERCENT, safe.heightPercent)
             // A crop saved by this version is the driver's choice, never the legacy default.
             .putBoolean(KEY_CLUSTER_CROP_ZOOM_MIGRATED, true)
             .apply()

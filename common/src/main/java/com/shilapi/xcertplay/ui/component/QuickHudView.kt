@@ -44,6 +44,7 @@ class QuickHudView(
     private val onToggleNight: () -> Unit,
     private val onExit: () -> Unit,
     private val onDismiss: () -> Unit,
+    private val onClusterCrop: (() -> Unit)? = null,
     private val onSampleTelemetry: (((PerformanceSnapshot) -> Unit) -> Unit)? = null,
 ) : FrameLayout(context) {
 
@@ -136,6 +137,14 @@ class QuickHudView(
             onToggleNight()
         }
         bar.addView(nightButton, barParams())
+
+        if (onClusterCrop != null) {
+            val cropButton = action(context.getString(R.string.hud_cluster_crop)) {
+                dismissNow()
+                onClusterCrop.invoke()
+            }
+            bar.addView(cropButton, barParams())
+        }
 
         exitButton = action(context.getString(R.string.close_app)) {
             if (exitArmed) {

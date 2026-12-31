@@ -557,6 +557,25 @@
     <string name="cluster_crop_done">完成</string>
     <string name="cluster_crop_open_in_carplay">在 CarPlay 中实时微调</string>
     <string name="cluster_crop_armed_hint">已启用微调浮窗，进入 CarPlay 后自动显示。</string>
+    <string name="hud_cluster_crop">仪表截取</string>
+    <string name="cluster_crop_width">宽</string>
+    <string name="cluster_crop_height">高</string>
+    <string name="cluster_crop_scale">等比</string>
+    <string name="cluster_crop_overlay_status_range">范围 %1$d%%×%2$d%% · 中心 %3$d%%,%4$d%% · 拖动框可移动/四角缩放</string>
+    <string name="cluster_crop_badge_range">仪表截取 %1$d%%×%2$d%%</string>
     <string name="cluster_crop_overlay_status">镜像 %1$s · 水平 %2$d%% · 垂直 %3$d%%</string>
     <string name="cluster_crop_badge">仪表镜像 %1$s</string>
+    <string name="mtk_low_latency_decode">MTK 硬件低延迟解码</string>
+    <string name="mtk_low_latency_decode_description">在 OMX.MTK.VIDEO.DECODER.AVC 上启用 vdec-lowlatency 以降低帧缓冲延迟；如出现花屏或倒帧可关闭回退。</string>
+    <string name="prefer_5g_hotspot">优先 5GHz 热点</string>
+    <string name="prefer_5g_hotspot_description">通过 wifi.tethering.channel 优先使用 149/161 信道避开 2.4GHz 蓝牙干扰；可能影响车机自带热点的频段设置。</string>
+    <string name="hotspot_band_off">热点未开</string>
+    <string name="hotspot_band_switching">切换 5GHz 中…</string>
+    <string name="hotspot_band_5g">5GHz · Ch%1$d（配置）</string>
+    <string name="hotspot_band_5g_no_channel">5GHz（配置）</string>
+    <string name="hotspot_band_24g">2.4GHz · Ch%1$d</string>
+    <string name="hotspot_band_24g_no_channel">2.4GHz</string>
+    <string name="hotspot_band_24g_fused">2.4GHz · Ch%1$d（已回退）</string>
+    <string name="hotspot_band_24g_fused_no_channel">2.4GHz（已回退）</string>
+    <string name="hotspot_band_unknown">频段未知</string>
 </resources>

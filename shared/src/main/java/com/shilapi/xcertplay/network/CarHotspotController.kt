@@ -216,12 +216,27 @@ class CarHotspotController(context: Context) {
         timeoutMillis: Long = DEFAULT_OP_TIMEOUT_MILLIS,
         spendDriverWifi: Boolean = true,
         stillCurrent: () -> Boolean = { true },
+        prefer5g: Boolean = true,
     ): HotspotStartResult {
         require(timeoutMillis > 0) { "timeoutMillis must be positive" }
         if (!stillCurrent()) return HotspotStartResult.TIMED_OUT
-        if (isHotspotFullyOn()) return HotspotStartResult.READY
         wifi ?: return HotspotStartResult.NO_WIFI_SERVICE
         if (setApEnabled == null && !RootShellBridge.isAvailable()) return HotspotStartResult.UNSUPPORTED
+
+        if (isHotspotFullyOn()) {
+            if (RootShellBridge.isAvailable()) {
+                maybeAlignRunningHotspotBand(prefer5g, timeoutMillis, stillCurrent)
+            }
+            return if (isHotspotFullyOn()) HotspotStartResult.READY else HotspotStartResult.TIMED_OUT
+        }
+
+        if (prefer5g && RootShellBridge.isAvailable()) {
+            return enableHotspotWith5g(timeoutMillis, spendDriverWifi, stillCurrent)
+        }
+
+        if (!prefer5g && RootShellBridge.isAvailable()) {
+            restoreOriginalChannelIfSaved()
+        }
 
         return enableHotspot(
             spendStation = mayReleaseStationMode(spendDriverWifi, !isStationFullyOff()),
@@ -229,6 +244,298 @@ class CarHotspotController(context: Context) {
                 ensureStationDisabled(STATION_OP_TIMEOUT_MILLIS, stillCurrent) && isStationFullyOff()
             },
         ) { enableAccessPointUntil(timeoutMillis, stillCurrent) }
+    }
+
+    private fun enableHotspotWith5g(
+        timeoutMillis: Long,
+        spendDriverWifi: Boolean,
+        stillCurrent: () -> Boolean,
+    ): HotspotStartResult {
+        val bootKey = readBootKey()
+        val prefs = appContext.getSharedPreferences(PREFS_5G, Context.MODE_PRIVATE)
+        val fusedBoot = prefs.getString(KEY_FUSED_BOOT, "").orEmpty()
+        if (!Hotspot5gPolicy.mayApply5gBeforeStart(true, bootKey, fusedBoot, switching5g.get()) ||
+            (bootKey.isEmpty() && fusedThisProcess)
+        ) {
+            return enableHotspotDefault(timeoutMillis, spendDriverWifi, stillCurrent)
+        }
+        if (!switching5g.compareAndSet(false, true)) {
+            return enableHotspotDefault(timeoutMillis, spendDriverWifi, stillCurrent)
+        }
+        publishBandSnapshot(HotspotBandSnapshot(HotspotBandPhase.SWITCHING))
+        val apTimeout = maxOf(timeoutMillis, AP_5G_OP_TIMEOUT_MILLIS)
+        return try {
+            saveOriginalChannelIfUnset()
+            val stationOk = if (mayReleaseStationMode(spendDriverWifi, !isStationFullyOff())) {
+                ensureStationDisabled(STATION_OP_TIMEOUT_MILLIS, stillCurrent) && isStationFullyOff()
+            } else {
+                true
+            }
+            if (!stationOk) return HotspotStartResult.RADIO_BUSY
+
+            var channelModified = false
+            for (channel in Hotspot5gPolicy.TARGET_5G_CHANNELS) {
+                if (!stillCurrent()) {
+                    if (channelModified) restoreOriginalChannelIfSaved()
+                    return HotspotStartResult.TIMED_OUT
+                }
+                DiagLog.i(TAG, "5GHz hotspot attempt channel=$channel timeoutMs=$apTimeout")
+                if (!RootShellBridge.execute("/system/bin/setprop ${Hotspot5gPolicy.PROP_TETHERING_CHANNEL} $channel")) {
+                    DiagLog.w(TAG, "5GHz setprop failed for channel=$channel; aborting 5GHz attempts")
+                    break
+                }
+                channelModified = true
+                val result = enableAccessPointUntil(apTimeout, stillCurrent)
+                if (result == HotspotStartResult.READY) {
+                    val config = readHostapdConfig()
+                    val band = config.band
+                    if (band == HostapdBand.BAND_5G) {
+                        DiagLog.i(TAG, "5GHz hotspot active per hostapd.conf (channel=${config.channel ?: channel}); iAP2 0x5703 still reports 0")
+                        return HotspotStartResult.READY
+                    }
+                    DiagLog.w(TAG, "5GHz hotspot channel=$channel ended with band=$band hostapdChannel=${config.channel}")
+                    if (band == HostapdBand.BAND_UNKNOWN) {
+                        // Do not tear down a working hotspot when hostapd.conf cannot be read.
+                        return HotspotStartResult.READY
+                    }
+                    val releaseErr = releaseForStationMode(apTimeout, stillCurrent)
+                    if (releaseErr != null && !isHotspotFullyOff()) {
+                        DiagLog.w(TAG, "5GHz retry could not disable running AP ($releaseErr); stopping attempts")
+                        break
+                    }
+                } else {
+                    val phase = readApPhase()
+                    val config = readHostapdConfig()
+                    DiagLog.w(
+                        TAG,
+                        "5GHz hotspot channel=$channel did not reach READY: result=$result apPhase=$phase hostapdBand=${config.band} hostapdChannel=${config.channel}",
+                    )
+                    if (!isHotspotFullyOff()) {
+                        // Clean up any half-up/late-up AP before trying the next channel or falling back.
+                        val releaseErr = releaseForStationMode(apTimeout, stillCurrent)
+                        if (releaseErr != null && !isHotspotFullyOff()) {
+                            DiagLog.w(TAG, "5GHz cleanup could not disable AP ($releaseErr); stopping attempts")
+                            break
+                        }
+                    }
+                }
+            }
+
+            if (!stillCurrent()) {
+                if (channelModified) restoreOriginalChannelIfSaved()
+                return HotspotStartResult.TIMED_OUT
+            }
+
+            // Both 149 and 161 failed to produce a confirmed 5GHz AP: fuse for this boot and restore 2.4GHz.
+            fuse5gForBoot(bootKey)
+            restoreOriginalChannelIfSaved()
+            DiagLog.w(TAG, "5GHz hotspot fused for this boot; falling back to 2.4GHz")
+            if (isHotspotFullyOn()) HotspotStartResult.READY else enableAccessPointUntil(apTimeout, stillCurrent)
+        } finally {
+            switching5g.set(false)
+            refreshBandSnapshot()
+        }
+    }
+
+    private fun maybeAlignRunningHotspotBand(
+        prefer5g: Boolean,
+        timeoutMillis: Long,
+        stillCurrent: () -> Boolean,
+    ) {
+        val bootKey = readBootKey()
+        val prefs = appContext.getSharedPreferences(PREFS_5G, Context.MODE_PRIVATE)
+        val fusedBoot = prefs.getString(KEY_FUSED_BOOT, "").orEmpty()
+        val forcedBoot = prefs.getString(KEY_FORCED_SWITCH_BOOT, "").orEmpty()
+        val currentBand = readHostapdBand()
+        if (!prefer5g) {
+            if (currentBand == HostapdBand.BAND_5G && prefs.getBoolean(KEY_ORIG_CHANNEL_SAVED, false)) {
+                if (!switching5g.compareAndSet(false, true)) return
+                publishBandSnapshot(HotspotBandSnapshot(HotspotBandPhase.SWITCHING))
+                try {
+                    DiagLog.i(TAG, "5GHz preference disabled; restoring original 2.4GHz hotspot channel")
+                    val releaseErr = releaseForStationMode(timeoutMillis, stillCurrent)
+                    if (releaseErr != null && !isHotspotFullyOff()) {
+                        DiagLog.w(TAG, "Could not disable 5GHz AP for 2.4GHz restore: $releaseErr")
+                        return
+                    }
+                    restoreOriginalChannelIfSaved()
+                    enableAccessPointUntil(timeoutMillis, stillCurrent)
+                } finally {
+                    switching5g.set(false)
+                    refreshBandSnapshot()
+                }
+            }
+            return
+        }
+        if (bootKey.isEmpty() && (fusedThisProcess || forcedSwitchThisProcess)) return
+        if (!Hotspot5gPolicy.mayForceSwitchFrom24g(true, currentBand, bootKey, fusedBoot, forcedBoot, switching5g.get())) {
+            return
+        }
+        if (!switching5g.compareAndSet(false, true)) return
+        publishBandSnapshot(HotspotBandSnapshot(HotspotBandPhase.SWITCHING))
+        val apTimeout = maxOf(timeoutMillis, AP_5G_OP_TIMEOUT_MILLIS)
+        try {
+            saveOriginalChannelIfUnset()
+            forcedSwitchThisProcess = true
+            if (bootKey.isNotEmpty()) {
+                prefs.edit().putString(KEY_FORCED_SWITCH_BOOT, bootKey).apply()
+            }
+            DiagLog.i(TAG, "Running hotspot is 2.4GHz; performing one-shot switch to 5GHz (timeoutMs=$apTimeout)")
+            val initialReleaseErr = releaseForStationMode(apTimeout, stillCurrent)
+            if (initialReleaseErr != null && !isHotspotFullyOff()) {
+                DiagLog.w(TAG, "Skipping 5GHz forced switch: could not disable 2.4GHz AP ($initialReleaseErr)")
+                return
+            }
+            if (!stillCurrent()) return
+            var channelModified = false
+            for (channel in Hotspot5gPolicy.TARGET_5G_CHANNELS) {
+                if (!stillCurrent()) {
+                    if (channelModified) restoreOriginalChannelIfSaved()
+                    return
+                }
+                DiagLog.i(TAG, "5GHz hotspot forced switch attempt channel=$channel")
+                if (!RootShellBridge.execute("/system/bin/setprop ${Hotspot5gPolicy.PROP_TETHERING_CHANNEL} $channel")) {
+                    DiagLog.w(TAG, "5GHz forced switch setprop failed for channel=$channel; aborting")
+                    break
+                }
+                channelModified = true
+                val result = enableAccessPointUntil(apTimeout, stillCurrent)
+                if (result == HotspotStartResult.READY) {
+                    val config = readHostapdConfig()
+                    val band = config.band
+                    if (band == HostapdBand.BAND_5G || band == HostapdBand.BAND_UNKNOWN) {
+                        DiagLog.i(TAG, "5GHz forced switch finished with band=$band (channel=${config.channel ?: channel})")
+                        return
+                    }
+                    DiagLog.w(TAG, "5GHz forced switch channel=$channel ended with band=$band hostapdChannel=${config.channel}")
+                    val releaseErr = releaseForStationMode(apTimeout, stillCurrent)
+                    if (releaseErr != null && !isHotspotFullyOff()) {
+                        DiagLog.w(TAG, "5GHz forced switch retry could not disable AP ($releaseErr); stopping")
+                        break
+                    }
+                } else {
+                    val phase = readApPhase()
+                    val config = readHostapdConfig()
+                    DiagLog.w(
+                        TAG,
+                        "5GHz forced switch channel=$channel did not reach READY: result=$result apPhase=$phase hostapdBand=${config.band} hostapdChannel=${config.channel}",
+                    )
+                    if (!isHotspotFullyOff()) {
+                        val releaseErr = releaseForStationMode(apTimeout, stillCurrent)
+                        if (releaseErr != null && !isHotspotFullyOff()) {
+                            DiagLog.w(TAG, "5GHz forced switch cleanup could not disable AP ($releaseErr); stopping")
+                            break
+                        }
+                    }
+                }
+            }
+            if (!stillCurrent()) {
+                if (channelModified) restoreOriginalChannelIfSaved()
+                return
+            }
+            fuse5gForBoot(bootKey)
+            restoreOriginalChannelIfSaved()
+            DiagLog.w(TAG, "5GHz forced switch failed; fused for this boot and restoring 2.4GHz")
+            if (!isHotspotFullyOn()) {
+                enableAccessPointUntil(apTimeout, stillCurrent)
+            }
+        } finally {
+            switching5g.set(false)
+            refreshBandSnapshot()
+        }
+    }
+
+    private fun enableHotspotDefault(
+        timeoutMillis: Long,
+        spendDriverWifi: Boolean,
+        stillCurrent: () -> Boolean,
+    ): HotspotStartResult = enableHotspot(
+        spendStation = mayReleaseStationMode(spendDriverWifi, !isStationFullyOff()),
+        releaseStationMode = {
+            ensureStationDisabled(STATION_OP_TIMEOUT_MILLIS, stillCurrent) && isStationFullyOff()
+        },
+    ) { enableAccessPointUntil(timeoutMillis, stillCurrent) }
+
+    /**
+     * Reads current hotspot band configuration off the main thread, caches it in [lastBandSnapshot],
+     * and notifies registered UI listeners when changed.
+     */
+    fun refreshBandSnapshot(): HotspotBandSnapshot {
+        val switching = switching5g.get()
+        if (switching) {
+            return HotspotBandSnapshot(HotspotBandPhase.SWITCHING).also(::publishBandSnapshot)
+        }
+        val on = isHotspotFullyOn()
+        if (!on) {
+            return HotspotBandSnapshot(HotspotBandPhase.OFF).also(::publishBandSnapshot)
+        }
+        val config = if (RootShellBridge.isAvailable()) {
+            readHostapdConfig()
+        } else {
+            HostapdConfig(HostapdBand.BAND_UNKNOWN, null)
+        }
+        return Hotspot5gPolicy.classifyBandSnapshot(
+            hotspotOn = true,
+            switching = false,
+            fusedForBoot = isFusedForCurrentBoot(),
+            config = config,
+        ).also(::publishBandSnapshot)
+    }
+
+    private fun isFusedForCurrentBoot(): Boolean {
+        val bootKey = readBootKey()
+        if (bootKey.isEmpty()) return fusedThisProcess
+        val fusedBoot = appContext.getSharedPreferences(PREFS_5G, Context.MODE_PRIVATE)
+            .getString(KEY_FUSED_BOOT, "").orEmpty()
+        return fusedBoot == bootKey
+    }
+
+    private fun readHostapdConfig(): HostapdConfig {
+        val (rc, body) = RootShellBridge.executeWithOutput("cat ${Hotspot5gPolicy.HOSTAPD_CONF_PATH}")
+        if (rc != 0) return HostapdConfig(HostapdBand.BAND_UNKNOWN, null)
+        return Hotspot5gPolicy.parseHostapdConfig(body)
+    }
+
+    private fun readHostapdBand(): HostapdBand = readHostapdConfig().band
+
+    private fun saveOriginalChannelIfUnset() {
+        val prefs = appContext.getSharedPreferences(PREFS_5G, Context.MODE_PRIVATE)
+        if (prefs.getBoolean(KEY_ORIG_CHANNEL_SAVED, false)) return
+        val (rc, body) = RootShellBridge.executeWithOutput("/system/bin/getprop ${Hotspot5gPolicy.PROP_TETHERING_CHANNEL}")
+        val value = if (rc == 0) body.trim() else ""
+        prefs.edit()
+            .putBoolean(KEY_ORIG_CHANNEL_SAVED, true)
+            .putString(KEY_ORIG_CHANNEL, value)
+            .apply()
+    }
+
+    private fun restoreOriginalChannelIfSaved() {
+        val prefs = appContext.getSharedPreferences(PREFS_5G, Context.MODE_PRIVATE)
+        if (!prefs.getBoolean(KEY_ORIG_CHANNEL_SAVED, false)) return
+        val restore = Hotspot5gPolicy.restoreChannelValue(prefs.getString(KEY_ORIG_CHANNEL, ""))
+        DiagLog.i(TAG, "Restoring ${Hotspot5gPolicy.PROP_TETHERING_CHANNEL}=$restore")
+        val ok = RootShellBridge.execute("/system/bin/setprop ${Hotspot5gPolicy.PROP_TETHERING_CHANNEL} $restore")
+        if (ok) {
+            prefs.edit().remove(KEY_ORIG_CHANNEL_SAVED).remove(KEY_ORIG_CHANNEL).apply()
+        } else {
+            DiagLog.w(TAG, "Failed to restore ${Hotspot5gPolicy.PROP_TETHERING_CHANNEL}=$restore; keeping saved original")
+        }
+    }
+
+    private fun fuse5gForBoot(bootKey: String) {
+        fusedThisProcess = true
+        if (bootKey.isNotEmpty()) {
+            appContext.getSharedPreferences(PREFS_5G, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_FUSED_BOOT, bootKey)
+                .apply()
+        }
+    }
+
+    private fun readBootKey(): String = try {
+        java.io.File("/proc/sys/kernel/random/boot_id").readText().trim()
+    } catch (_: Throwable) {
+        ""
     }
 
     /**
@@ -417,10 +724,44 @@ class CarHotspotController(context: Context) {
         return false
     }
 
-    private companion object {
-        const val TAG = "DiPlay-CarHotspot"
+    companion object {
+        private const val TAG = "DiPlay-CarHotspot"
         const val DEFAULT_OP_TIMEOUT_MILLIS = 2000L
+        const val AP_5G_OP_TIMEOUT_MILLIS = 6000L
         const val STATION_OP_TIMEOUT_MILLIS = 2000L
         const val STATE_POLL_MILLIS = 100L
+        private const val PREFS_5G = "diplay_hotspot_5g"
+        private const val KEY_ORIG_CHANNEL = "hotspot_orig_channel"
+        private const val KEY_ORIG_CHANNEL_SAVED = "hotspot_orig_channel_saved"
+        private const val KEY_FUSED_BOOT = "hotspot_5g_fused_boot_id"
+        private const val KEY_FORCED_SWITCH_BOOT = "hotspot_5g_forced_switch_boot_id"
+
+        internal val switching5g = java.util.concurrent.atomic.AtomicBoolean(false)
+        @Volatile internal var fusedThisProcess = false
+        @Volatile internal var forcedSwitchThisProcess = false
+        @Volatile var lastBandSnapshot: HotspotBandSnapshot = HotspotBandSnapshot(HotspotBandPhase.UNKNOWN)
+            private set
+        private val bandListeners = java.util.concurrent.CopyOnWriteArraySet<(HotspotBandSnapshot) -> Unit>()
+
+        fun addBandListener(listener: (HotspotBandSnapshot) -> Unit) {
+            bandListeners.add(listener)
+        }
+
+        fun removeBandListener(listener: (HotspotBandSnapshot) -> Unit) {
+            bandListeners.remove(listener)
+        }
+
+        fun isSwitching5g(): Boolean = switching5g.get()
+
+        fun reconcileBandSnapshot(cached: HotspotBandSnapshot?, hotspotOn: Boolean?): HotspotBandSnapshot =
+            Hotspot5gPolicy.reconcileCachedSnapshot(cached, hotspotOn, switching5g.get())
+
+        private fun publishBandSnapshot(snapshot: HotspotBandSnapshot) {
+            val previous = lastBandSnapshot
+            lastBandSnapshot = snapshot
+            if (previous != snapshot) {
+                bandListeners.forEach { listener -> runCatching { listener(snapshot) } }
+            }
+        }
     }
 }

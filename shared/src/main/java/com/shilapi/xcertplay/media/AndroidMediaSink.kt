@@ -40,6 +40,7 @@ class AndroidMediaSink(    surface: Surface? = null,
     private val videoWidth: Int = 1280,
     private val videoHeight: Int = 720,
     private val preferSoftwareHevcDecoder: Boolean = false,
+    private val preferMtkLowLatencyDecode: Boolean = true,
     private val advancedAudioChannelMapping: Boolean = false,
     private val navigationStreamType: Int = NavigationAudioStream.deviceDefault,
     onScreenStreamActiveChanged: ((Int, Boolean) -> Unit)? = null,
@@ -303,6 +304,7 @@ class AndroidMediaSink(    surface: Surface? = null,
                 videoWidth,
                 videoHeight,
                 preferSoftwareHevcDecoder,
+                preferMtkLowLatencyDecode,
                 requestKeyFrame = { requestVideoRecovery(type) },
                 report = { videoDiagnosticHandlers[type]?.invoke(it) },
             )
@@ -352,6 +354,7 @@ private class VideoDecoder(
     private val width: Int,
     private val height: Int,
     private val preferSoftwareHevcDecoder: Boolean,
+    private val preferMtkLowLatencyDecode: Boolean,
     private val requestKeyFrame: () -> Unit,
     private val report: (String) -> Unit,
 ) : Closeable {
@@ -365,6 +368,9 @@ private class VideoDecoder(
     private var firstFrameMarked = false
     private var firstInputMarked = false
     private var duplicateConfigLogged = false
+    private var mtkLowLatencyDisabled = false
+    private var mtkLowLatencyProven = false
+    private var mtkDecodeModeLogged = false
     private val referenceChain = VideoReferenceChain()
     private var lastKeyFrameRequestNs = 0L
     // The main screen keeps the historical log format; other screens are labelled.
@@ -459,9 +465,93 @@ private class VideoDecoder(
         }
         val codec = config.codec
         val codecData = config.codecData
+        var usedMtkLowLatency = false
+        var candidate: MediaCodec? = null
+        val next = try {
+            createDecoder(mime).also {
+                candidate = it
+                val isMtkAvc = it.name == MTK_AVC_DECODER_NAME
+                if (isMtkAvc && !mtkDecodeModeLogged) {
+                    mtkDecodeModeLogged = true
+                    DiagLog.i(TAG, "mtk.vdec.decodemode=${readSystemProperty("mtk.vdec.decodemode")}")
+                }
+                val useMtkLowLatency =
+                    Build.VERSION.SDK_INT < Build.VERSION_CODES.R &&
+                        preferMtkLowLatencyDecode &&
+                        !mtkLowLatencyDisabled &&
+                        isMtkAvc
+                val format = buildVideoFormat(mime, codec, codecData, useMtkLowLatency)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                    it.codecInfo.getCapabilitiesForType(mime).isFeatureSupported("low-latency")
+                ) {
+                    format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                }
+                usedMtkLowLatency = useMtkLowLatency
+                it.configure(format, surface, null, 0)
+                it.start()
+                if (useMtkLowLatency) {
+                    mtkLowLatencyProven = true
+                }
+            }
+        } catch (error: Exception) {
+            runCatching { candidate?.release() }
+            if (usedMtkLowLatency && !mtkLowLatencyProven) {
+                DiagLog.w(
+                    TAG,
+                    "MTK low-latency configure failed; recreating decoder without $KEY_MTK_LOW_LATENCY",
+                    error,
+                )
+                var fallbackCandidate: MediaCodec? = null
+                try {
+                    createDecoder(mime).also {
+                        fallbackCandidate = it
+                        // API 22 has no MediaFormat.removeKey(), so build a fresh MediaFormat without the key.
+                        val fallbackFormat = buildVideoFormat(mime, codec, codecData, useMtkLowLatency = false)
+                        it.configure(fallbackFormat, surface, null, 0)
+                        it.start()
+                        // Only disable low-latency when it has never worked on this decoder and
+                        // the fallback without vdec-lowlatency actually succeeds.
+                        mtkLowLatencyDisabled = true
+                    }
+                } catch (fallbackError: Exception) {
+                    runCatching { fallbackCandidate?.release() }
+                    DiagLog.e(TAG, "video decoder fallback configure failed mime=$mime size=${width}x$height", fallbackError)
+                    report("decoder configuration failed mime=$mime size=${width}x$height error=${fallbackError.javaClass.simpleName}")
+                    null
+                }
+            } else {
+                DiagLog.e(TAG, "video decoder configure failed mime=$mime size=${width}x$height", error)
+                report("decoder configuration failed mime=$mime size=${width}x$height error=${error.javaClass.simpleName}")
+                null
+            }
+        }
+        decoder = next
+        renderedFrameLogged = false
+        submittedFrameLogged = false
+        if (next != null) {
+            val llTag = if (usedMtkLowLatency && !mtkLowLatencyDisabled) " vdecLowLatency=1" else ""
+            report("decoder=${next.name} mime=$mime size=${width}x$height$llTag")
+            DiagLog.i(
+                TAG,
+                "video decoder configured name=${next.name} mime=$mime size=${width}x$height$llTag",
+            )
+        }
+        return next != null
+    }
+
+    private fun buildVideoFormat(
+        mime: String,
+        codec: VideoCodec,
+        codecData: ByteArray,
+        useMtkLowLatency: Boolean,
+    ): MediaFormat {
         val format = MediaFormat.createVideoFormat(mime, width, height).apply {
             setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, MAX_INPUT_SIZE)
             setInteger(MediaFormat.KEY_PRIORITY, 0)
+            // libstagefright checks only key presence and forces value=1; omit entirely when off.
+            if (useMtkLowLatency) {
+                setInteger(KEY_MTK_LOW_LATENCY, 1)
+            }
         }
         if (codec == VideoCodec.H265) {
             val csd = MediaCodecSupport.hevcCodecSpecificData(codecData)
@@ -471,34 +561,15 @@ private class VideoDecoder(
             if (sps.isNotEmpty()) format.setByteBuffer("csd-0", ByteBuffer.wrap(START_CODE + sps))
             if (pps.isNotEmpty()) format.setByteBuffer("csd-1", ByteBuffer.wrap(START_CODE + pps))
         }
-        var candidate: MediaCodec? = null
-        val next = try {
-            createDecoder(mime).also {
-                candidate = it
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
-                    it.codecInfo.getCapabilitiesForType(mime).isFeatureSupported("low-latency")) {
-                    format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-                }
-                it.configure(format, surface, null, 0)
-                it.start()
-            }
-        } catch (error: Exception) {
-            runCatching { candidate?.release() }
-            DiagLog.e(TAG, "video decoder configure failed mime=$mime size=${width}x$height", error)
-            report("decoder configuration failed mime=$mime size=${width}x$height error=${error.javaClass.simpleName}")
-            null
-        }
-        decoder = next
-        renderedFrameLogged = false
-        submittedFrameLogged = false
-        if (next != null) {
-            report("decoder=${next.name} mime=$mime size=${width}x$height")
-            DiagLog.i(
-                TAG,
-                "video decoder configured name=${next.name} mime=$mime size=${width}x$height",
-            )
-        }
-        return next != null
+        return format
+    }
+
+    private fun readSystemProperty(key: String): String = try {
+        val clazz = Class.forName("android.os.SystemProperties")
+        val get = clazz.getMethod("get", String::class.java, String::class.java)
+        (get.invoke(null, key, "<unset>") as? String).orEmpty().ifEmpty { "<empty>" }
+    } catch (_: Throwable) {
+        "<error>"
     }
 
     private fun createDecoder(mime: String): MediaCodec {
@@ -704,6 +775,8 @@ private class VideoDecoder(
         const val MAX_INPUT_SIZE = 8 * 1024 * 1024
         const val INPUT_TIMEOUT_US = 10_000L
         const val MAX_FRAME_AGE_NS = 250_000_000L
+        const val MTK_AVC_DECODER_NAME = "OMX.MTK.VIDEO.DECODER.AVC"
+        const val KEY_MTK_LOW_LATENCY = "vdec-lowlatency"
         val START_CODE = byteArrayOf(0x00, 0x00, 0x00, 0x01)
     }
 }

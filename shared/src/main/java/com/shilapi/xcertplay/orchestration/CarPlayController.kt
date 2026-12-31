@@ -2596,7 +2596,10 @@ class CarPlayController(
         val hotspotMode = effectiveHotspotMode(config.wirelessHotspotMode, Build.VERSION.SDK_INT)
         if (hotspotMode == WirelessHotspotMode.MANUAL) {
             val started = CarHotspotController(appContext)
-                .ensureEnabled(CAR_HOTSPOT_ENABLE_TIMEOUT_MILLIS)
+                .ensureEnabled(
+                    CAR_HOTSPOT_ENABLE_TIMEOUT_MILLIS,
+                    prefer5g = config.prefer5gHotspot,
+                )
             if (started != HotspotStartResult.READY) {
                 throw IOException(
                     "The car hotspot is off and DiPlay could not switch it on: ${started.reason}. " +

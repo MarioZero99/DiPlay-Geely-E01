@@ -36,20 +36,50 @@ data class FlyClusterCropSettings(
     val zoomPercent: Int = DEFAULT_ZOOM_PERCENT,
     val centerUPercent: Int = DEFAULT_CENTER_U_PERCENT,
     val centerVPercent: Int = DEFAULT_CENTER_V_PERCENT,
+    val widthPercent: Int = 0,
+    val heightPercent: Int = 0,
 ) {
-    fun sanitized(): FlyClusterCropSettings = FlyClusterCropSettings(
-        zoomPercent = zoomPercent.coerceIn(MIN_ZOOM_PERCENT, MAX_ZOOM_PERCENT),
-        centerUPercent = centerUPercent.coerceIn(MIN_CENTER_PERCENT, MAX_CENTER_PERCENT),
-        centerVPercent = centerVPercent.coerceIn(MIN_CENTER_PERCENT, MAX_CENTER_PERCENT),
-    )
+    fun sanitized(): FlyClusterCropSettings {
+        val safeZoom = zoomPercent.coerceIn(MIN_ZOOM_PERCENT, MAX_ZOOM_PERCENT)
+        val safeW = if (widthPercent == 0) 0 else widthPercent.coerceIn(MIN_SPAN_PERCENT, MAX_SPAN_PERCENT)
+        val safeH = if (heightPercent == 0) 0 else heightPercent.coerceIn(MIN_SPAN_PERCENT, MAX_SPAN_PERCENT)
+        return FlyClusterCropSettings(
+            zoomPercent = safeZoom,
+            centerUPercent = centerUPercent.coerceIn(MIN_CENTER_PERCENT, MAX_CENTER_PERCENT),
+            centerVPercent = centerVPercent.coerceIn(MIN_CENTER_PERCENT, MAX_CENTER_PERCENT),
+            widthPercent = safeW,
+            heightPercent = safeH,
+        )
+    }
+
+    fun effectiveWidthPercent(): Int {
+        val safe = sanitized()
+        return if (safe.widthPercent > 0) safe.widthPercent
+        else kotlin.math.round(10000f / safe.zoomPercent).toInt().coerceIn(MIN_SPAN_PERCENT, MAX_SPAN_PERCENT)
+    }
+
+    fun effectiveHeightPercent(): Int {
+        val safe = sanitized()
+        return if (safe.heightPercent > 0) safe.heightPercent
+        else kotlin.math.round(10000f / safe.zoomPercent).toInt().coerceIn(MIN_SPAN_PERCENT, MAX_SPAN_PERCENT)
+    }
 
     fun toCrop(): FlyClusterCrop {
         val safe = sanitized()
-        return FlyClusterCrop.fromCenterZoom(
-            centerU = safe.centerUPercent / 100f,
-            centerV = safe.centerVPercent / 100f,
-            zoom = safe.zoomPercent / 100f,
-        )
+        return if (safe.widthPercent == 0 && safe.heightPercent == 0) {
+            FlyClusterCrop.fromCenterZoom(
+                centerU = safe.centerUPercent / 100f,
+                centerV = safe.centerVPercent / 100f,
+                zoom = safe.zoomPercent / 100f,
+            )
+        } else {
+            FlyClusterCrop.fromCenterSize(
+                centerU = safe.centerUPercent / 100f,
+                centerV = safe.centerVPercent / 100f,
+                width = safe.effectiveWidthPercent() / 100f,
+                height = safe.effectiveHeightPercent() / 100f,
+            )
+        }
     }
 
     companion object {
@@ -58,6 +88,10 @@ data class FlyClusterCropSettings(
         const val ZOOM_STEP_PERCENT = 5
         const val DEFAULT_ZOOM_PERCENT = 140
         const val LEGACY_DEFAULT_ZOOM_PERCENT = 150
+
+        const val MIN_SPAN_PERCENT = 25
+        const val MAX_SPAN_PERCENT = 100
+        const val SPAN_STEP_PERCENT = 4
 
         const val MIN_CENTER_PERCENT = 0
         const val MAX_CENTER_PERCENT = 100
@@ -120,10 +154,19 @@ data class FlyClusterCrop(
         fun fromCenterZoom(centerU: Float, centerV: Float, zoom: Float): FlyClusterCrop {
             val safeZoom = if (zoom.isFinite()) zoom.coerceAtLeast(1f) else 1f
             val span = 1f / safeZoom
-            val half = span * 0.5f
-            val u0 = (centerU - half).coerceIn(0f, 1f - span)
-            val v0 = (centerV - half).coerceIn(0f, 1f - span)
-            return FlyClusterCrop(u0, v0, (u0 + span).coerceAtMost(1f), (v0 + span).coerceAtMost(1f))
+            return fromCenterSize(centerU, centerV, span, span)
+        }
+
+        /**
+         * Builds a crop rect centered at ([centerU], [centerV]) with explicit normalized [width]
+         * and [height] in `(0, 1]`, clamped cleanly inside `[0, 1]`.
+         */
+        fun fromCenterSize(centerU: Float, centerV: Float, width: Float, height: Float): FlyClusterCrop {
+            val safeW = if (width.isFinite()) width.coerceIn(0.1f, 1f) else 1f
+            val safeH = if (height.isFinite()) height.coerceIn(0.1f, 1f) else 1f
+            val u0 = (centerU - safeW * 0.5f).coerceIn(0f, 1f - safeW)
+            val v0 = (centerV - safeH * 0.5f).coerceIn(0f, 1f - safeH)
+            return FlyClusterCrop(u0, v0, (u0 + safeW).coerceAtMost(1f), (v0 + safeH).coerceAtMost(1f))
         }
     }
 }

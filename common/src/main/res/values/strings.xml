@@ -559,6 +559,25 @@
     <string name="cluster_crop_done">Done</string>
     <string name="cluster_crop_open_in_carplay">Adjust Live in CarPlay</string>
     <string name="cluster_crop_armed_hint">Overlay armed. Open CarPlay to adjust live.</string>
+    <string name="hud_cluster_crop">Cluster crop</string>
+    <string name="cluster_crop_width">W</string>
+    <string name="cluster_crop_height">H</string>
+    <string name="cluster_crop_scale">Both</string>
+    <string name="cluster_crop_overlay_status_range">Range %1$d%%×%2$d%% · Center %3$d%%,%4$d%% · Drag box or corners</string>
+    <string name="cluster_crop_badge_range">Cluster %1$d%%×%2$d%%</string>
     <string name="cluster_crop_overlay_status">Mirror %1$s · Horizontal %2$d%% · Vertical %3$d%%</string>
     <string name="cluster_crop_badge">Cluster %1$s</string>
+    <string name="mtk_low_latency_decode">MTK hardware low-latency decode</string>
+    <string name="mtk_low_latency_decode_description">Enables MediaTek vdec-lowlatency on OMX.MTK.VIDEO.DECODER.AVC to reduce frame buffering delay. Turn off if artifacts appear.</string>
+    <string name="prefer_5g_hotspot">Prefer 5GHz hotspot</string>
+    <string name="prefer_5g_hotspot_description">Uses channel 149/161 via wifi.tethering.channel to avoid 2.4GHz Bluetooth interference. May affect the head unit\'s own hotspot band.</string>
+    <string name="hotspot_band_off">Hotspot off</string>
+    <string name="hotspot_band_switching">Switching 5GHz…</string>
+    <string name="hotspot_band_5g">5GHz · Ch%1$d (cfg)</string>
+    <string name="hotspot_band_5g_no_channel">5GHz (cfg)</string>
+    <string name="hotspot_band_24g">2.4GHz · Ch%1$d</string>
+    <string name="hotspot_band_24g_no_channel">2.4GHz</string>
+    <string name="hotspot_band_24g_fused">2.4GHz · Ch%1$d (fallback)</string>
+    <string name="hotspot_band_24g_fused_no_channel">2.4GHz (fallback)</string>
+    <string name="hotspot_band_unknown">Band unknown</string>
 </resources>

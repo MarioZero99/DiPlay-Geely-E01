@@ -59,6 +59,7 @@ class CarPlayRuntimeConfig(
     val manualHotspotBand: ManualHotspotBand = ManualHotspotBand.AUTO,
     val manualHotspotChannel: Int = 0,
     val manualHotspotSecurity: ManualHotspotSecurity = ManualHotspotSecurity.WPA2,
+    val prefer5gHotspot: Boolean = true,
     /**
      * Every password the driver has saved, one per network, in existing-Wi-Fi mode.
      *

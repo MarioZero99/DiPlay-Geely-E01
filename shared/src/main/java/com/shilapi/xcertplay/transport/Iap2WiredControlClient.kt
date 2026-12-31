@@ -57,6 +57,8 @@ class Iap2WiredControlClient(
         onProgress("iap2 power/subscriptions sent")
 
         var forwardedFrames = 0
+        var lastForwardedLogId = -1
+        var suppressedForwardedLogs = 0
         var carPlayStartSessions = 0
         var locationActive = false
         var locationSentLogged = false
@@ -134,7 +136,18 @@ class Iap2WiredControlClient(
                     }
 
                     else -> {
-                        onProgress("iap2 rx=0x${incoming.messageId.toString(16).padStart(4, '0')}")
+                        if (incoming.messageId == 0x5001 && lastForwardedLogId == incoming.messageId) {
+                            suppressedForwardedLogs++
+                        } else {
+                            val suffix = if (suppressedForwardedLogs > 0) {
+                                " (prev 0x5001 suppressed=$suppressedForwardedLogs)"
+                            } else {
+                                ""
+                            }
+                            suppressedForwardedLogs = 0
+                            lastForwardedLogId = incoming.messageId
+                            onProgress("iap2 rx=0x${incoming.messageId.toString(16).padStart(4, '0')}$suffix")
+                        }
                         onIncoming(incoming)
                         forwardedFrames++
                     }

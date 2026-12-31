@@ -101,6 +101,28 @@ class QuickHudViewTest {
     }
 
     @Test
+    fun clusterCropButtonOpensEditorAndDismissesHud() {
+        var cropClicks = 0
+        val view = QuickHudView(
+            RuntimeEnvironment.getApplication(),
+            night = false,
+            audioStream = 10,
+            onDisconnect = {},
+            onAudioSelected = {},
+            onToggleNight = {},
+            onExit = {},
+            onDismiss = {},
+            onClusterCrop = { cropClicks++ },
+        )
+        view.open()
+        assertEquals(View.VISIBLE, view.visibility)
+
+        assertTrue(clickText(view, "Cluster crop"))
+        assertEquals(1, cropClicks)
+        assertEquals(View.GONE, view.visibility)
+    }
+
+    @Test
     fun telemetryBarVisibleOnlyWhenExperimentalEnabled() {
         val snapshot = com.shilapi.performance.model.PerformanceSnapshot(
             cpu = com.shilapi.performance.model.CpuMetrics(25, 4, 1500),

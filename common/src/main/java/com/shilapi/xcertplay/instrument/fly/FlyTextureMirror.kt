@@ -59,6 +59,7 @@ internal class FlyTextureMirror(
     private var onBroken: (() -> Unit)? = null
     private var frameLogged = false
     private var lastSlowLogMs = 0L
+    private val timingWindow = MirrorTimingWindow()
     private val frameGate = FlyMirrorFrameGate()
     private val watchdog: Runnable = Runnable {
         if (closing) return@Runnable
@@ -286,23 +287,35 @@ internal class FlyTextureMirror(
         }
         // The frame is consumed even when only the cluster window is current: an unconsumed
         // texture fills the decoder's output queue and stops the centre picture with it.
+        val tTexStart = System.nanoTime()
         texture.updateTexImage()
         frameGate.noteConsumedOne()
         texture.getTransformMatrix(texMatrix)
+        val texUs = (System.nanoTime() - tTexStart) / 1_000L
         // Centre context is the picture the driver is looking at. A frame that only reached the
         // cluster window, or reached neither, still counts toward tearing the mirror down.
         var failed = !centerCurrent
+        var drawCenterUs = 0L
+        var swapCenterUs = 0L
         if (centerCurrent) {
+            val tDrawC = System.nanoTime()
             draw(centerWidth, centerHeight, quadTexCoords)
+            val tSwapC = System.nanoTime()
+            drawCenterUs = (tSwapC - tDrawC) / 1_000L
             val centerShown = EGL14.eglSwapBuffers(eglDisplay, centerWindow)
+            swapCenterUs = (System.nanoTime() - tSwapC) / 1_000L
             if (!centerShown) failed = true
         }
         val cropPending = pendingClusterCrop != null
         var clusterShown = false
+        var clusterDrawn = false
+        var drawClusterUs = 0L
+        var swapClusterUs = 0L
         if (frameGate.shouldDrawCluster(android.os.SystemClock.uptimeMillis(), cropPending)) {
             if (!EGL14.eglMakeCurrent(eglDisplay, clusterWindow, clusterWindow, eglContext)) {
                 failed = true
             } else {
+                clusterDrawn = true
                 val nextCrop = pendingClusterCrop
                 if (nextCrop != null) {
                     pendingClusterCrop = null
@@ -310,8 +323,12 @@ internal class FlyTextureMirror(
                     clusterTexCoords.put(nextCrop.toTexCoords())
                     clusterTexCoords.position(0)
                 }
+                val tDrawK = System.nanoTime()
                 draw(clusterWidth, clusterHeight, clusterTexCoords)
+                val tSwapK = System.nanoTime()
+                drawClusterUs = (tSwapK - tDrawK) / 1_000L
                 clusterShown = EGL14.eglSwapBuffers(eglDisplay, clusterWindow)
+                swapClusterUs = (System.nanoTime() - tSwapK) / 1_000L
                 if (clusterShown) {
                     frameGate.noteClusterDrawn(android.os.SystemClock.uptimeMillis())
                 } else {
@@ -331,12 +348,28 @@ internal class FlyTextureMirror(
             log(FlyMirrorLog.frame())
             onFrame?.invoke()
         }
-        val spentMs = (System.nanoTime() - startedNs) / 1_000_000L
+        val nowNs = System.nanoTime()
+        val spentMs = (nowNs - startedNs) / 1_000_000L
+        timingWindow.record(
+            texUs = texUs,
+            centerDrawn = centerCurrent,
+            drawCUs = drawCenterUs,
+            swapCUs = swapCenterUs,
+            clusterDrawn = clusterDrawn,
+            drawKUs = drawClusterUs,
+            swapKUs = swapClusterUs,
+            totalUs = (nowNs - startedNs) / 1_000L,
+        )
+        timingWindow.flushIfDue(nowNs / 1_000_000L)?.let(log)
         if (spentMs > SLOW_MS) {
-            val nowMs = System.nanoTime() / 1_000_000L
+            val nowMs = nowNs / 1_000_000L
             if (lastSlowLogMs == 0L || nowMs - lastSlowLogMs >= SLOW_LOG_GAP_MS) {
                 lastSlowLogMs = nowMs
-                log("fly.display paint slow $spentMs")
+                log(
+                    "fly.display paint slow $spentMs " +
+                        "(tex=${texUs / 1000}ms drawC=${drawCenterUs / 1000}ms swapC=${swapCenterUs / 1000}ms " +
+                        "drawK=${drawClusterUs / 1000}ms swapK=${swapClusterUs / 1000}ms)",
+                )
             }
         }
     }
@@ -469,12 +502,104 @@ internal class FlyTextureMirror(
         onBroken = null
     }
 
-    private companion object {
+    internal companion object {
         const val FRAME_WIDTH = 1920
         const val FRAME_HEIGHT = 720
         const val SLOW_MS = 32L
         const val SLOW_LOG_GAP_MS = 5_000L
         const val CLOSE_JOIN_MS = 2_000L
+
+        private class StageAcc {
+            private val samples = LongArray(MAX_TIMING_SAMPLES)
+            private var sampleCount = 0
+            var sumUs = 0L
+            var maxUs = 0L
+            var count = 0
+
+            fun add(us: Long) {
+                sumUs += us
+                if (us > maxUs) maxUs = us
+                if (sampleCount < samples.size) {
+                    samples[sampleCount++] = us
+                }
+                count++
+            }
+
+            fun avgUs(): Long = if (count == 0) 0L else sumUs / count
+
+            fun p95Us(): Long {
+                if (sampleCount == 0) return 0L
+                java.util.Arrays.sort(samples, 0, sampleCount)
+                val idx = ((sampleCount - 1) * 95) / 100
+                return samples[idx]
+            }
+
+            fun summary(): String = "${formatMs(avgUs())}/${formatMs(p95Us())}/${formatMs(maxUs)}ms"
+
+            fun reset() {
+                sumUs = 0L
+                maxUs = 0L
+                count = 0
+                sampleCount = 0
+            }
+        }
+
+        internal class MirrorTimingWindow {
+            private var lastFlushMs = -1L
+            private val tex = StageAcc()
+            private val drawC = StageAcc()
+            private val swapC = StageAcc()
+            private val drawK = StageAcc()
+            private val swapK = StageAcc()
+            private val total = StageAcc()
+
+            fun record(
+                texUs: Long,
+                centerDrawn: Boolean,
+                drawCUs: Long,
+                swapCUs: Long,
+                clusterDrawn: Boolean,
+                drawKUs: Long,
+                swapKUs: Long,
+                totalUs: Long,
+            ) {
+                tex.add(texUs)
+                if (centerDrawn) {
+                    drawC.add(drawCUs)
+                    swapC.add(swapCUs)
+                }
+                if (clusterDrawn) {
+                    drawK.add(drawKUs)
+                    swapK.add(swapKUs)
+                }
+                total.add(totalUs)
+            }
+
+            fun flushIfDue(nowMs: Long): String? {
+                if (lastFlushMs < 0L) {
+                    lastFlushMs = nowMs
+                    return null
+                }
+                if (nowMs - lastFlushMs < SLOW_LOG_GAP_MS || total.count == 0) return null
+                lastFlushMs = nowMs
+                val msg = "fly.display timing n=${total.count} k=${drawK.count} " +
+                    "total=${total.summary()} " +
+                    "tex=${tex.summary()} " +
+                    "drawC=${drawC.summary()} " +
+                    "swapC=${swapC.summary()} " +
+                    "drawK=${drawK.summary()} " +
+                    "swapK=${swapK.summary()}"
+                tex.reset(); drawC.reset(); swapC.reset(); drawK.reset(); swapK.reset(); total.reset()
+                return msg
+            }
+        }
+
+        private const val MAX_TIMING_SAMPLES = 512
+
+        private fun formatMs(us: Long): String {
+            val safe = us.coerceAtLeast(0L)
+            return "${safe / 1_000L}.${(safe % 1_000L) / 100L}"
+        }
 
         fun directFloats(values: FloatArray): FloatBuffer =
             ByteBuffer.allocateDirect(values.size * 4).order(ByteOrder.nativeOrder())

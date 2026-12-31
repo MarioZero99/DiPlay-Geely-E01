@@ -101,6 +101,8 @@ class Iap2WirelessControlClient(
         onReady()
 
         var forwardedFrames = 0
+        var lastForwardedLogId = -1
+        var suppressedForwardedLogs = 0
         var wifiConfigurationsSent = 0
         var carPlayStartSessionsSent = 0
         var preTransportWiFiConfigurationsSent = 0
@@ -278,7 +280,19 @@ class Iap2WirelessControlClient(
                     }
 
                     else -> {
-                        onProgress("iap2 rx=0x${incoming.messageId.toString(16).padStart(4, '0')}")
+                        // Log-layer deduplication for high-frequency messages (e.g. 0x5001 media updates).
+                        if (incoming.messageId == 0x5001 && lastForwardedLogId == incoming.messageId) {
+                            suppressedForwardedLogs++
+                        } else {
+                            val suffix = if (suppressedForwardedLogs > 0) {
+                                " (prev 0x5001 suppressed=$suppressedForwardedLogs)"
+                            } else {
+                                ""
+                            }
+                            suppressedForwardedLogs = 0
+                            lastForwardedLogId = incoming.messageId
+                            onProgress("iap2 rx=0x${incoming.messageId.toString(16).padStart(4, '0')}$suffix")
+                        }
                         onIncoming(incoming)
                         forwardedFrames++
                     }

@@ -10,6 +10,8 @@ import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.shilapi.xcertplay.host.R
+import com.shilapi.xcertplay.network.HotspotBandPhase
+import com.shilapi.xcertplay.network.HotspotBandSnapshot
 import com.shilapi.xcertplay.transport.WirelessHotspotMode
 import com.shilapi.xcertplay.ui.theme.ThemePalette
 
@@ -45,8 +47,10 @@ class QuickWidgetsView(
      * where one can only refuse.
      */
     private val sameWifiOffered: Boolean = true,
+    bandSnapshot: HotspotBandSnapshot = HotspotBandSnapshot(HotspotBandPhase.UNKNOWN),
 ) : LinearLayout(context) {
 
+    private val hotspotBandBadge: TextView
     private val hotspotTab: Button
     private val wifiTab: Button
     private val hotspotRow: LinearLayout
@@ -72,6 +76,7 @@ class QuickWidgetsView(
         val joinedWifi: String?,
         val audioChannelLabel: String,
         val bluetoothRestartEnabled: Boolean,
+        val bandSnapshot: HotspotBandSnapshot,
     )
 
     init {
@@ -83,12 +88,23 @@ class QuickWidgetsView(
             background = cardBg()
             setPadding(dp(18), dp(16), dp(18), dp(16))
         }
-        wireless.addView(TextView(context).apply {
-            text = context.getString(R.string.wireless_carplay)
-            textSize = 14f
+        val wirelessHeader = row().apply { gravity = Gravity.CENTER_VERTICAL }
+        wirelessHeader.addView(
+            TextView(context).apply {
+                text = context.getString(R.string.wireless_carplay)
+                textSize = 14f
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                setTextColor(palette.textMain)
+            },
+            LayoutParams(0, -2, 1f),
+        )
+        hotspotBandBadge = TextView(context).apply {
+            textSize = 11.5f
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            setTextColor(palette.textMain)
-        })
+            setPadding(dp(8), dp(3), dp(8), dp(3))
+        }
+        wirelessHeader.addView(hotspotBandBadge)
+        wireless.addView(wirelessHeader)
 
         // The two quick routes, as a two-segment拨块. A saved local-only mode is neither of these,
         // so neither segment lights and neither row is shown: the card then offers the way to the
@@ -200,7 +216,7 @@ class QuickWidgetsView(
         addView(View(context).apply { layoutParams = LayoutParams(1, dp(14)) })
         addView(drawerCard(onOpenDrawer), LayoutParams(-1, dp(64)))
 
-        updateState(mode, hotspotSsid, joinedWifi, audioChannelLabel, bluetoothRestartEnabled)
+        updateState(mode, hotspotSsid, joinedWifi, audioChannelLabel, bluetoothRestartEnabled, bandSnapshot)
     }
 
     /**
@@ -217,8 +233,16 @@ class QuickWidgetsView(
         joinedWifi: String?,
         audioChannelLabel: String,
         bluetoothRestartEnabled: Boolean,
+        bandSnapshot: HotspotBandSnapshot = HotspotBandSnapshot(HotspotBandPhase.UNKNOWN),
     ) {
-        val state = WidgetState(mode, hotspotSsid, joinedWifi, audioChannelLabel, bluetoothRestartEnabled)
+        val state = WidgetState(
+            mode,
+            hotspotSsid,
+            joinedWifi,
+            audioChannelLabel,
+            bluetoothRestartEnabled,
+            bandSnapshot,
+        )
         if (state == shownState) return
         shownState = state
         currentMode = mode
@@ -238,9 +262,75 @@ class QuickWidgetsView(
         // Wi-Fi settings" and a joined-network label on the card in a mode that joins nothing.
         hotspotRow.visibility = if (isHotspot) View.VISIBLE else View.GONE
         wifiRow.visibility = if (isExistingWifi) View.VISIBLE else View.GONE
+        hotspotBandBadge.visibility = if (isHotspot) View.VISIBLE else View.GONE
+        if (isHotspot) paintBandBadge(bandSnapshot)
         hotspotEdit.text = context.getString(R.string.edit_saved_hotspot_prefix) + hotspotSsid
         wifiEdit.text = joinedWifi ?: context.getString(R.string.existing_wifi_not_joined)
         audioValue.text = audioChannelLabel
+    }
+
+    private fun paintBandBadge(snapshot: HotspotBandSnapshot) {
+        val text: String
+        val fgColor: Int
+        val bgColor: Int
+        val borderColor: Int
+        when (snapshot.phase) {
+            HotspotBandPhase.BAND_5G -> {
+                text = if (snapshot.channel != null) {
+                    context.getString(R.string.hotspot_band_5g, snapshot.channel)
+                } else {
+                    context.getString(R.string.hotspot_band_5g_no_channel)
+                }
+                fgColor = palette.statusReady
+                bgColor = palette.cardInner
+                borderColor = palette.statusReady
+            }
+            HotspotBandPhase.SWITCHING -> {
+                text = context.getString(R.string.hotspot_band_switching)
+                fgColor = palette.accent
+                bgColor = palette.accentSoft
+                borderColor = palette.accent
+            }
+            HotspotBandPhase.BAND_24G_FUSED -> {
+                text = if (snapshot.channel != null) {
+                    context.getString(R.string.hotspot_band_24g_fused, snapshot.channel)
+                } else {
+                    context.getString(R.string.hotspot_band_24g_fused_no_channel)
+                }
+                fgColor = WARNING_AMBER
+                bgColor = palette.cardInner
+                borderColor = WARNING_AMBER
+            }
+            HotspotBandPhase.BAND_24G -> {
+                text = if (snapshot.channel != null) {
+                    context.getString(R.string.hotspot_band_24g, snapshot.channel)
+                } else {
+                    context.getString(R.string.hotspot_band_24g_no_channel)
+                }
+                fgColor = palette.textMuted
+                bgColor = palette.cardInner
+                borderColor = palette.cardBorder
+            }
+            HotspotBandPhase.OFF -> {
+                text = context.getString(R.string.hotspot_band_off)
+                fgColor = palette.textMuted
+                bgColor = palette.cardInner
+                borderColor = palette.cardBorder
+            }
+            HotspotBandPhase.UNKNOWN -> {
+                text = context.getString(R.string.hotspot_band_unknown)
+                fgColor = palette.textMuted
+                bgColor = palette.cardInner
+                borderColor = palette.cardBorder
+            }
+        }
+        hotspotBandBadge.text = text
+        hotspotBandBadge.setTextColor(fgColor)
+        hotspotBandBadge.background = GradientDrawable().apply {
+            setColor(bgColor)
+            cornerRadius = dp(6).toFloat()
+            setStroke(dp(1), borderColor)
+        }
     }
 
     private fun paintTab(tab: Button, active: Boolean) {
@@ -308,4 +398,8 @@ class QuickWidgetsView(
     }
 
     private fun dp(value: Int) = (value * resources.displayMetrics.density).toInt()
+
+    private companion object {
+        val WARNING_AMBER = 0xFFD97706.toInt()
+    }
 }

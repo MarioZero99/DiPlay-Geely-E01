@@ -64,4 +64,26 @@ class FlyClusterCropTest {
         val crop = FlyClusterCrop.MAP_FOCUS
         assertEquals(crop.u1 - crop.u0, 1f / 1.40f, 1e-4f)
     }
+
+    @Test
+    fun explicitWidthAndHeightSupportIndependentRangeAdjustment() {
+        val settings = FlyClusterCropSettings(
+            centerUPercent = 30,
+            centerVPercent = 60,
+            widthPercent = 50,
+            heightPercent = 80,
+        )
+        val crop = settings.toCrop()
+        assertEquals(0.50f, crop.u1 - crop.u0, 1e-5f)
+        assertEquals(0.80f, crop.v1 - crop.v0, 1e-5f)
+        assertEquals(0.05f, crop.u0, 1e-5f)
+        assertEquals(0.20f, crop.v0, 1e-5f)
+    }
+
+    @Test
+    fun widthAndHeightSanitizeToValidRange() {
+        val safe = FlyClusterCropSettings(widthPercent = 5, heightPercent = 180).sanitized()
+        assertEquals(FlyClusterCropSettings.MIN_SPAN_PERCENT, safe.widthPercent)
+        assertEquals(FlyClusterCropSettings.MAX_SPAN_PERCENT, safe.heightPercent)
+    }
 }

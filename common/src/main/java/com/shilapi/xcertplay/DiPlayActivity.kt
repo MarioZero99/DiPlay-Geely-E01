@@ -441,10 +441,14 @@ class DiPlayActivity : ComponentActivity() {
         // Opening the app never starts a connection. Wireless or USB is chosen on the connect button.
         if (initialLaunch) initialLaunch = false
         else render()
+        CarHotspotController.addBandListener(hotspotBandListener)
+        hotspotBandSnapshot = CarHotspotController.lastBandSnapshot
+        requestHotspotBandRefresh()
         requestWirelessSync(WirelessSyncReason.RESUME)
         VehicleGovernance.ensureConfiguredState()
     }
     override fun onPause() {
+        CarHotspotController.removeBandListener(hotspotBandListener)
         unregisterUsbTopology()
         unregisterMediaMount()
         handler.removeCallbacks(tick)
@@ -457,6 +461,7 @@ class DiPlayActivity : ComponentActivity() {
         super.onPause()
     }
     override fun onDestroy() {
+        CarHotspotController.removeBandListener(hotspotBandListener)
         handler.removeCallbacks(maintenanceTick)
         // The tone outlives the page it was started from otherwise: a 4.5s release callback holds a
         // native AudioTrack, and an Activity destroyed inside those 4.5 seconds used to leave it
@@ -705,6 +710,7 @@ class DiPlayActivity : ComponentActivity() {
             onRestartBluetooth = { confirmBluetoothRestart() },
             bluetoothRestartEnabled = !CarPlayBackgroundSession.hasSession() && !bluetoothRestartInProgress,
             sameWifiOffered = WirelessHotspotMode.EXISTING_WIFI in connectionReport().wirelessModes,
+            bandSnapshot = currentHotspotBandSnapshot(),
         )
         widgets = quick
 
@@ -785,7 +791,6 @@ class DiPlayActivity : ComponentActivity() {
                 val columns = CardColumns(col)
                 bucket(columns, R.string.display_and_audio, R.string.display_and_audio_hint, R.string.apply_reconnects_carplay_for_size_resolution_music_buffer)
                 displayPerformanceCard(columns)
-                clusterCropCard(columns)
                 clusterMediaMetadataCard(columns)
             },
             buildGovernanceSection = { col ->
@@ -1308,78 +1313,8 @@ class DiPlayActivity : ComponentActivity() {
 
     private fun displayCards(columns: CardColumns) {
         displayPerformanceCard(columns)
-        clusterCropCard(columns)
         clusterMediaMetadataCard(columns)
         audioRoutingCard(columns)
-    }
-
-    private fun clusterCropCard(columns: CardColumns) {
-        columns.card(R.string.cluster_crop_title, R.drawable.ic_dp_display) { card ->
-            card.addView(label(getString(R.string.cluster_crop_description), 14, MUTED).apply {
-                setPadding(0, 0, 0, dp(14))
-            })
-            val current = AirPlayPersistence.loadClusterCropSettings(this)
-            val zoomText = String.format(java.util.Locale.US, "%.2f×", current.zoomPercent / 100f)
-            card.addView(
-                label(
-                    getString(
-                        R.string.cluster_crop_overlay_status,
-                        zoomText,
-                        current.centerUPercent,
-                        current.centerVPercent,
-                    ),
-                    15,
-                    TEXT,
-                    true,
-                ).apply { setPadding(0, 0, 0, dp(12)) },
-            )
-            val zoomRow = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = android.view.Gravity.CENTER_VERTICAL
-            }
-            zoomRow.addView(button(getString(R.string.cluster_crop_zoom_out), false) {
-                nudgeClusterZoom(-com.shilapi.xcertplay.instrument.fly.FlyClusterCropSettings.ZOOM_STEP_PERCENT)
-            })
-            zoomRow.addView(android.view.View(this), LinearLayout.LayoutParams(dp(12), 1))
-            zoomRow.addView(button(getString(R.string.cluster_crop_zoom_in), false) {
-                nudgeClusterZoom(com.shilapi.xcertplay.instrument.fly.FlyClusterCropSettings.ZOOM_STEP_PERCENT)
-            })
-            card.addView(zoomRow)
-            card.addView(space(12))
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = android.view.Gravity.CENTER_VERTICAL
-            }
-            row.addView(button(getString(R.string.cluster_crop_open_in_carplay), true) {
-                com.shilapi.xcertplay.instrument.fly.FlyLiveCrop.requestEditor()
-                if (CarPlayBackgroundSession.hasSession()) {
-                    startActivity(
-                        android.content.Intent(this, CarPlayHostActivity::class.java)
-                            .addFlags(android.content.Intent.FLAG_ACTIVITY_REORDER_TO_FRONT),
-                    )
-                } else {
-                    toast(getString(R.string.cluster_crop_armed_hint))
-                }
-            })
-            row.addView(android.view.View(this), LinearLayout.LayoutParams(dp(12), 1))
-            row.addView(button(getString(R.string.cluster_crop_preset_map), false) {
-                applyClusterCrop(com.shilapi.xcertplay.instrument.fly.FlyClusterCropSettings.MAP_FOCUS)
-                toast(getString(R.string.cluster_crop_preset_map))
-            })
-            card.addView(row)
-        }
-    }
-
-    private fun applyClusterCrop(settings: com.shilapi.xcertplay.instrument.fly.FlyClusterCropSettings) {
-        val safe = settings.sanitized()
-        AirPlayPersistence.saveClusterCropSettings(this, safe)
-        com.shilapi.xcertplay.instrument.fly.FlyLiveCrop.apply(safe.toCrop())
-        render()
-    }
-
-    private fun nudgeClusterZoom(deltaPercent: Int) {
-        val current = AirPlayPersistence.loadClusterCropSettings(this)
-        applyClusterCrop(current.copy(zoomPercent = current.zoomPercent + deltaPercent))
     }
 
     private fun clusterMediaMetadataCard(columns: CardColumns) {
@@ -1415,6 +1350,10 @@ class DiPlayActivity : ComponentActivity() {
                 AirPlayPersistence.saveHevcEnabled(this, it == 1)
             }
             toggle(card, getString(R.string.direct_video_surface), getString(R.string.direct_video_surface_description), AirPlayPersistence.loadDirectSurfaceView(this)) { AirPlayPersistence.saveDirectSurfaceView(this, it) }
+            toggle(card, getString(R.string.mtk_low_latency_decode), getString(R.string.mtk_low_latency_decode_description), AirPlayPersistence.loadMtkLowLatencyDecode(this)) { AirPlayPersistence.saveMtkLowLatencyDecode(this, it) }
+            toggle(card, getString(R.string.prefer_5g_hotspot), getString(R.string.prefer_5g_hotspot_description), AirPlayPersistence.loadPrefer5gHotspot(this)) {
+                AirPlayPersistence.savePrefer5gHotspot(this, it)
+            }
             toggle(card, getString(R.string.right_hand_drive), getString(R.string.place_carplay_s_controls_closer_to_the_driver), AirPlayPersistence.loadRightHandDrive(this)) { AirPlayPersistence.saveRightHandDrive(this, it) }
             toggle(card, getString(R.string.full_screen), getString(R.string.hide_the_car_s_system_bars_while_carplay_is_open), AirPlayPersistence.loadHideTopBar(this) && AirPlayPersistence.loadHideBottomBar(this)) {
                 AirPlayPersistence.saveHideTopBar(this, it); AirPlayPersistence.saveHideBottomBar(this, it)
@@ -2155,7 +2094,14 @@ class DiPlayActivity : ComponentActivity() {
             DiagLog.i(TAG_CAR_HOTSPOT, "sync skipped reason=$reason target=$target gen=$generation")
             return radioAlreadyMatches(target, hotspotOn, hotspotOff, stationOn, stationOff)
         }
-        if (radioAlreadyMatches(target, hotspotOn, hotspotOff, stationOn, stationOff)) return true
+        val prefer5g = AirPlayPersistence.loadPrefer5gHotspot(applicationContext)
+        val allow5gAlign = (reason == WirelessSyncReason.APP_START || reason == WirelessSyncReason.RESUME) &&
+            target == WirelessRadioTarget.HOTSPOT_ON &&
+            hotspotOn &&
+            prefer5g
+        if (!allow5gAlign && radioAlreadyMatches(target, hotspotOn, hotspotOff, stationOn, stationOff)) {
+            return true
+        }
         if (reason == WirelessSyncReason.APP_START) {
             DiagLog.i(TAG_CAR_HOTSPOT, "app-start hotspot begin mode=$mode")
         }
@@ -2166,6 +2112,7 @@ class DiPlayActivity : ComponentActivity() {
                     CAR_HOTSPOT_AUTO_ENABLE_TIMEOUT_MILLIS,
                     spendDriverWifi = true,
                     stillCurrent = still,
+                    prefer5g = prefer5g,
                 )
                 if (still() && result != HotspotStartResult.READY) {
                     lastSyncFailureAt = SystemClock.elapsedRealtime()
@@ -2202,12 +2149,45 @@ class DiPlayActivity : ComponentActivity() {
         runOnUiThread {
             if (isFinishing || !syncRequestStillCurrent(generation, wirelessSyncGeneration.get())) return@runOnUiThread
             invalidateNetworkCache()
+            requestHotspotBandRefresh()
             val connectNow = connectAfterSync
             if (connectNow) connectAfterSync = false
             if (page == "home") refreshStatus() else render()
             if (!connectNow) return@runOnUiThread
             if (ready && !carHotspotOff()) connect(true) else refuseConnection(null, WirelessGap.HOTSPOT_OFF)
         }
+    }
+
+    @Volatile private var hotspotBandSnapshot: com.shilapi.xcertplay.network.HotspotBandSnapshot? = null
+    private val bandProbeInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val hotspotBandListener: (com.shilapi.xcertplay.network.HotspotBandSnapshot) -> Unit = { snapshot ->
+        hotspotBandSnapshot = snapshot
+        runOnUiThread {
+            if (!isFinishing && !isDestroyed && page == "home") refreshStatus()
+        }
+    }
+
+    private fun currentHotspotBandSnapshot(): com.shilapi.xcertplay.network.HotspotBandSnapshot =
+        CarHotspotController.reconcileBandSnapshot(
+            cached = hotspotBandSnapshot,
+            hotspotOn = networkStatus.get().hotspotOn,
+        )
+
+    private fun requestHotspotBandRefresh() {
+        if (!bandProbeInFlight.compareAndSet(false, true)) return
+        Thread({
+            try {
+                val snapshot = CarHotspotController(applicationContext).refreshBandSnapshot()
+                hotspotBandSnapshot = snapshot
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed && page == "home") refreshStatus()
+                }
+            } catch (error: Throwable) {
+                DiagLog.w(TAG_CAR_HOTSPOT, "hotspot band refresh failed: ${error.message}")
+            } finally {
+                bandProbeInFlight.set(false)
+            }
+        }, "hotspot-band-probe").apply { isDaemon = true }.start()
     }
 
     private fun wakeCarHotspotInBackground() {
@@ -3296,6 +3276,7 @@ class DiPlayActivity : ComponentActivity() {
             joinedWifiName(),
             audioChannelLabel(),
             !CarPlayBackgroundSession.hasSession() && !bluetoothRestartInProgress,
+            currentHotspotBandSnapshot(),
         )
     }
     private fun reportFileName() = "DiPlay-${SimpleDateFormat("yyyyMMdd-HHmmss-SSS", Locale.US).format(Date())}.txt"
@@ -4309,8 +4290,8 @@ class DiPlayActivity : ComponentActivity() {
         /** Where the app-start hotspot switch reports itself, beside the connect-time one. */
         private const val TAG_CAR_HOTSPOT = "DiPlay-CarHotspot"
 
-        /** The same budget the connect-time switch gets: the firmware is polled until it reports. */
-        private const val CAR_HOTSPOT_AUTO_ENABLE_TIMEOUT_MILLIS = 2000L
+        /** SoftAP bring-up via root service call on MT6735 takes ~2.5-4s; allow enough time before judging timeout. */
+        private const val CAR_HOTSPOT_AUTO_ENABLE_TIMEOUT_MILLIS = 6000L
         private const val SYNC_FAILURE_COOLDOWN_MILLIS = 15_000L
 
         private val WARNING = Color.rgb(255, 196, 128)
