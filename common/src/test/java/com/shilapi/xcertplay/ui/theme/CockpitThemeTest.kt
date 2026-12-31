@@ -49,4 +49,34 @@ class CockpitThemeTest {
         assertEquals(0xFFF4F6FA.toInt(), paletteDay.screenBg)
         assertEquals(0xFFFF5E00.toInt(), paletteDay.accent) // 极氪橙
     }
+
+    @Test
+    fun testVehicleDayNightOverridesSystemDayUiModeInAutoCar() {
+        val nightPalette = CockpitThemeManager.resolvePalette(
+            skin = AppSkin.ZEEKR_WHITE,
+            schedule = ThemeSchedule.AUTO_CAR,
+            uiMode = 0x11, // UI_MODE_TYPE_NORMAL | UI_MODE_NIGHT_NO
+            currentHour = 14,
+            vehicleDarkMode = true,
+        )
+        assertEquals(0xFF0B0E14.toInt(), nightPalette.screenBg)
+
+        val dayPalette = CockpitThemeManager.resolvePalette(
+            skin = AppSkin.ZEEKR_WHITE,
+            schedule = ThemeSchedule.AUTO_CAR,
+            uiMode = Configuration.UI_MODE_NIGHT_YES,
+            currentHour = 22,
+            vehicleDarkMode = false,
+        )
+        assertEquals(0xFFF4F6FA.toInt(), dayPalette.screenBg)
+
+        val fallbackNight = CockpitThemeManager.resolvePalette(
+            skin = AppSkin.ZEEKR_WHITE,
+            schedule = ThemeSchedule.AUTO_CAR,
+            uiMode = Configuration.UI_MODE_NIGHT_YES,
+            currentHour = 12,
+            vehicleDarkMode = null,
+        )
+        assertEquals(0xFF0B0E14.toInt(), fallbackNight.screenBg)
+    }
 }

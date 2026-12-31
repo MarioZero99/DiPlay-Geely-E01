@@ -63,6 +63,7 @@ import com.shilapi.xcertplay.transport.WirelessGap
 import com.shilapi.xcertplay.update.UpdateCardController
 import com.shilapi.xcertplay.update.UpdateInstaller
 import com.shilapi.xcertplay.update.UpdateStorageCleaner
+import com.shilapi.xcertplay.vehicle.XingruiDayNightSource
 import com.shilapi.xcertplay.transport.WirelessReadiness
 import com.shilapi.xcertplay.transport.WirelessReadinessCheck
 import com.shilapi.xcertplay.transport.WirelessReadinessInput
@@ -108,6 +109,8 @@ class DiPlayActivity : ComponentActivity() {
     private var bluetoothRestartSheet: ConfirmSheetView? = null
     /** The palette this redraw resolved to; the cockpit's views are built from it. */
     private var palette: ThemePalette = CockpitThemeManager.ZEEKR_WHITE_PALETTE
+    private var dayNightSource: XingruiDayNightSource? = null
+    @Volatile private var vehicleDarkMode: Boolean? = null
     /**
      * What the last redraw resolved the palette from, so a clock-driven schedule can be re-checked
      * without reading storage on every tick. The palette itself is one of the manager's constants,
@@ -310,6 +313,27 @@ class DiPlayActivity : ComponentActivity() {
         // download: a download that is about to fetch a package should not be the first thing to
         // find out the last one was never finished.
         sweepUpdateFolderInBackground()
+        dayNightSource = XingruiDayNightSource.create(this) { nextVehicleDark ->
+            runOnUiThread {
+                if (isFinishing || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1 && isDestroyed)) {
+                    return@runOnUiThread
+                }
+                if (vehicleDarkMode == nextVehicleDark) return@runOnUiThread
+                vehicleDarkMode = nextVehicleDark
+                if (themeScheduleAtRender == ThemeSchedule.AUTO_CAR) {
+                    val expected = CockpitThemeManager.resolvePalette(
+                        skinAtRender,
+                        themeScheduleAtRender,
+                        resources.configuration.uiMode,
+                        Calendar.getInstance().get(Calendar.HOUR_OF_DAY),
+                        vehicleDarkMode,
+                    )
+                    if (expected !== palette) {
+                        render()
+                    }
+                }
+            }
+        }
         setupError = runCatching {
             // Loading the CarPlay identity is crypto and file I/O on the drawing thread, so its cost
             // belongs in the report next to the rest of the cold start rather than in a guess.
@@ -449,6 +473,8 @@ class DiPlayActivity : ComponentActivity() {
     }
     override fun onPause() {
         CarHotspotController.removeBandListener(hotspotBandListener)
+        dayNightSource?.close()
+        dayNightSource = null
         unregisterUsbTopology()
         unregisterMediaMount()
         handler.removeCallbacks(tick)
@@ -462,6 +488,8 @@ class DiPlayActivity : ComponentActivity() {
     }
     override fun onDestroy() {
         CarHotspotController.removeBandListener(hotspotBandListener)
+        dayNightSource?.close()
+        dayNightSource = null
         handler.removeCallbacks(maintenanceTick)
         // The tone outlives the page it was started from otherwise: a 4.5s release callback holds a
         // native AudioTrack, and an Activity destroyed inside those 4.5 seconds used to leave it
@@ -522,6 +550,7 @@ class DiPlayActivity : ComponentActivity() {
             themeScheduleAtRender,
             resources.configuration.uiMode,
             Calendar.getInstance().get(Calendar.HOUR_OF_DAY),
+            vehicleDarkMode,
         )
         pageScroll?.let { if (scrollYPage == page) pageScrollY = it.scrollY }
         if (scrollYPage != page) { scrollYPage = page; pageScrollY = 0 }
@@ -3216,6 +3245,7 @@ class DiPlayActivity : ComponentActivity() {
                 themeScheduleAtRender,
                 resources.configuration.uiMode,
                 Calendar.getInstance().get(Calendar.HOUR_OF_DAY),
+                vehicleDarkMode,
             )
             if (expected !== palette) {
                 render()

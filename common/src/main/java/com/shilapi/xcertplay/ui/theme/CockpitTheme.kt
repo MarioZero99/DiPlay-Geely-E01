@@ -1,7 +1,7 @@
 package com.shilapi.xcertplay.ui.theme
 
 import android.content.res.Configuration
-import com.shilapi.xcertplay.isDarkMode
+import com.shilapi.xcertplay.resolveCarDarkMode
 
 enum class AppSkin(val key: String) {
     ZEEKR_WHITE("zeekr_white"),
@@ -102,8 +102,14 @@ object CockpitThemeManager {
 
     fun isNightHour(hour: Int): Boolean = hour >= 18 || hour < 6
 
-    fun resolvePalette(skin: AppSkin, schedule: ThemeSchedule, uiMode: Int, currentHour: Int): ThemePalette {
-        val carDark = isDarkMode(uiMode)
+    fun resolvePalette(
+        skin: AppSkin,
+        schedule: ThemeSchedule,
+        uiMode: Int,
+        currentHour: Int,
+        vehicleDarkMode: Boolean? = null,
+    ): ThemePalette {
+        val carDark = resolveCarDarkMode(uiMode, vehicleDarkMode)
         // The two automatic schedules are different answers to "who decides": the car's own
         // head-unit signal, or the clock. OR-ing them made both follow whichever said night first,
         // which is how "follow the car" turned dark at six in the evening with the car still in day.

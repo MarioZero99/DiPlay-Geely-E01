@@ -16,4 +16,12 @@ class DarkModeTest {
         assertFalse(isDarkMode(Configuration.UI_MODE_NIGHT_NO))
         assertFalse(isDarkMode(Configuration.UI_MODE_NIGHT_UNDEFINED))
     }
+
+    @Test
+    fun vehicleDarkModeOverridesUiModeWhenAvailableAndFallsBackWhenNull() {
+        assertTrue(resolveCarDarkMode(Configuration.UI_MODE_NIGHT_NO, vehicleDarkMode = true))
+        assertFalse(resolveCarDarkMode(Configuration.UI_MODE_NIGHT_YES, vehicleDarkMode = false))
+        assertTrue(resolveCarDarkMode(Configuration.UI_MODE_NIGHT_YES, vehicleDarkMode = null))
+        assertFalse(resolveCarDarkMode(Configuration.UI_MODE_NIGHT_NO, vehicleDarkMode = null))
+    }
 }

@@ -88,6 +88,8 @@ import com.shilapi.xcertplay.network.CarPlayVpnService
 import com.shilapi.xcertplay.network.ExistingWifiDriverCredentials
 import com.shilapi.xcertplay.orchestration.AttemptTracker
 import com.shilapi.xcertplay.orchestration.CarPlayController
+import com.shilapi.xcertplay.ui.theme.ThemeSchedule
+import com.shilapi.xcertplay.vehicle.XingruiDayNightSource
 import com.shilapi.xcertplay.orchestration.CarPlayRuntimeConfig
 import com.shilapi.xcertplay.orchestration.CarPlayFailureReason
 import com.shilapi.xcertplay.orchestration.CarPlayStatus
@@ -202,6 +204,9 @@ class CarPlayHostActivity : ComponentActivity() {
     /** Reflection-based reader for Xingrui ECarX AdaptAPI climate and PM2.5 readings. */
     private var climateSource: XingruiClimateSource? = null
     @Volatile private var latestClimate: XingruiClimateSnapshot? = null
+    /** Reflection-based reader for Geely E01 / GKUI 19 ECarX AdaptAPI day/night mode. */
+    private var dayNightSource: XingruiDayNightSource? = null
+    @Volatile private var vehicleDarkMode: Boolean? = null
     /** True between NAV_ON and NAV_OFF while the cluster accepts opcode 1899 TBT updates. */
     @Volatile private var flyNavActive = false
     /** Incremented on every NAV_ON/NAV_OFF reset so queued TBT tasks cannot race cleanup. */
@@ -621,7 +626,24 @@ class CarPlayHostActivity : ComponentActivity() {
         // Session log reset and file rotation are executed asynchronously on sessionLogExecutor
         // to prevent disk I/O from stalling the main thread.
         PerfTrace.span("startup/session-log", warnAboveMs = 100) { initializeSessionLog() }
-        darkMode = isDarkMode(resources.configuration.uiMode)
+        darkMode = resolveEffectiveCarDarkMode(resources.configuration.uiMode)
+        dayNightSource = XingruiDayNightSource.create(this) { nextVehicleDark ->
+            runOnUiThread {
+                if (isFinishing || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1 && isDestroyed)) {
+                    return@runOnUiThread
+                }
+                vehicleDarkMode = nextVehicleDark
+                if (AirPlayPersistence.loadThemeSchedule(this) == ThemeSchedule.AUTO_CAR) {
+                    val nextDarkMode = resolveCarDarkMode(resources.configuration.uiMode, nextVehicleDark)
+                    if (nextDarkMode != darkMode) {
+                        darkMode = nextDarkMode
+                        quickHud?.setNight(darkMode)
+                        syncAirPlayDarkMode()
+                        appendLog("Vehicle day/night changed: night=$darkMode")
+                    }
+                }
+            }
+        }
         advancedAudioChannelMappingSupported =
             resources.getBoolean(R.bool.config_advanced_audio_channel_mapping)
         airPlayIdentity = AirPlayPersistence.loadIdentity(this)
@@ -895,9 +917,10 @@ class CarPlayHostActivity : ComponentActivity() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        val nextDarkMode = isDarkMode(newConfig.uiMode)
+        val nextDarkMode = resolveEffectiveCarDarkMode(newConfig.uiMode)
         if (nextDarkMode != darkMode) {
             darkMode = nextDarkMode
+            quickHud?.setNight(darkMode)
             syncAirPlayDarkMode()
         }
         applyFullscreenMode()
@@ -925,6 +948,8 @@ class CarPlayHostActivity : ComponentActivity() {
         clusterFly = null
         climateSource?.close()
         climateSource = null
+        dayNightSource?.close()
+        dayNightSource = null
         if (shouldSendNavOff) {
             try {
                 flyTbtExecutor.execute {
@@ -2420,6 +2445,15 @@ class CarPlayHostActivity : ComponentActivity() {
             appendLog("Connection could not start: ${error.javaClass.simpleName}")
             shutdown(false, "foreground service could not start")
             setConnectionStage(getString(R.string.could_not_start_carplay_return_to_diplay_and_check_app_per))
+        }
+    }
+
+    private fun resolveEffectiveCarDarkMode(uiMode: Int): Boolean {
+        val schedule = AirPlayPersistence.loadThemeSchedule(this)
+        return if (schedule == ThemeSchedule.AUTO_CAR) {
+            resolveCarDarkMode(uiMode, vehicleDarkMode)
+        } else {
+            isDarkMode(uiMode)
         }
     }
 
