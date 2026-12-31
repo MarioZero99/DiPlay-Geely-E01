@@ -61,6 +61,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import com.shilapi.xcertplay.system.MtkHpsCoreController
 import com.shilapi.xcertplay.airplay.AirPlayConfig
 import com.shilapi.performance.PerformanceMonitor
 import com.shilapi.performance.model.MediaMetrics
@@ -506,6 +507,14 @@ class CarPlayHostActivity : ComponentActivity() {
     }
     private val shuttingDown = AtomicBoolean(false)
     private val mainHandler = Handler(Looper.getMainLooper())
+    private var hpsCores: MtkHpsCoreController? = null
+
+    private fun hpsCores(): MtkHpsCoreController =
+        hpsCores ?: MtkHpsCoreController(File(filesDir, "mtk-hps-lock.txt")).also {
+            hpsCores = it
+            it.setFocus(hasWindowFocus())
+            it.start()
+        }
     /** The Bluetooth stack reports from its own threads; everything it says about the adapter goes through here. */
     private val adapterUi = MainThreadPoster(
         isMainThread = { Looper.myLooper() == Looper.getMainLooper() },
@@ -866,6 +875,8 @@ class CarPlayHostActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        hpsCores().setStopped(false)
+        hpsCores().setResumed(true)
         val languagePreference = AppLocale.preference(this)
         if (Build.VERSION.SDK_INT < 33 && languagePreference != languagePreferenceAtCreate) {
             languagePreferenceAtCreate = languagePreference
@@ -897,8 +908,14 @@ class CarPlayHostActivity : ComponentActivity() {
     // DiPlay answers for is the driver's table in SteeringWheelKeyMappings, and the wheel's media keys
     // come in on the media button paths, not here.
 
+    override fun onPause() {
+        hpsCores().setResumed(false)
+        super.onPause()
+    }
+
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
+        hpsCores().setFocus(hasFocus)
         // A gesture sequence dies with the focus: whatever is left of it is never going to be
         // finished, and a half-finished one would swallow the first touches after the screen is back.
         if (!hasFocus) swipe.reset()
@@ -906,6 +923,7 @@ class CarPlayHostActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        hpsCores().setStopped(true)
         // The controller, USB/iAP2 link, and VPN attachment intentionally outlive the UI.
         swipe.reset()
         // And so does the bar's timer, but not the bar: it belongs to this window and is put away
@@ -933,6 +951,8 @@ class CarPlayHostActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        hpsCores?.close()
+        hpsCores = null
         adapterPage?.close()
         adapterPage = null
         runCatching { unregisterReceiver(flySafetyReceiver) }
@@ -2177,6 +2197,7 @@ class CarPlayHostActivity : ComponentActivity() {
                     }
                     activeAirPlaySession = session
                     CarPlayBackgroundSession.active = true
+                    hpsCores().setSessionActive(true)
                     reconnectAttempts = 0
                     // Remember the successful family in memory for subsequent reconnects in this session.
                     val boundFamily = if (session.localAddress is Inet6Address) "IPv6" else "IPv4"
@@ -2190,6 +2211,7 @@ class CarPlayHostActivity : ComponentActivity() {
                 runOnUiThread {
                     if (activeAirPlaySession === session) activeAirPlaySession = null
                     CarPlayBackgroundSession.active = false
+                    hpsCores().setSessionActive(false)
                     if (controllerGeneration != restartGeneration) return@runOnUiThread
                     // A finished session must not leave the adapter undiscoverable, even if the
                     // menu is open and there is no reconnect.
@@ -3084,8 +3106,11 @@ class CarPlayHostActivity : ComponentActivity() {
     private val flySafetyReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
-                ACTION_RADAR_STATUS ->
-                    clusterFly?.onRadar(intent.getIntExtra(EXTRA_RADAR_STATE, 0) == 1)
+                ACTION_RADAR_STATUS -> {
+                    val active = intent.getIntExtra(EXTRA_RADAR_STATE, 0) == 1
+                    hpsCores().setRadarActive(active)
+                    clusterFly?.onRadar(active)
+                }
 
                 ACTION_ECALL_STATUS -> {
                     val type = intent.getStringExtra(EXTRA_ECALL_TYPE)

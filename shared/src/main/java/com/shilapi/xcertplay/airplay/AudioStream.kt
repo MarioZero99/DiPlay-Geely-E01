@@ -1,5 +1,8 @@
 package com.shilapi.xcertplay.airplay
 
+import android.os.Process
+import com.shilapi.xcertplay.media.MediaBufferPools
+import com.shilapi.xcertplay.media.PooledBuffer
 import java.io.Closeable
 import java.io.IOException
 import java.net.DatagramPacket
@@ -34,10 +37,28 @@ class AudioStream(
     interface Listener {
         fun onStarted(firstSample: Int) {}
         fun onRtp(rtp: ByteArray, sample: Int) {}
+
+        /** Takes ownership of [packet]. The default copies it for [onRtp] and releases it. */
+        fun onPooledRtp(packet: PooledBuffer, sample: Int) {
+            val copy = packet.data.copyOf(packet.length)
+            packet.release()
+            onRtp(copy, sample)
+        }
+
         /**
          * [wire] is valid only until this method returns. [rtp], when present, is a
          * private copy that [onRtp] also receives; the caller will not overwrite it.
          */
+        fun onPooledPacket(
+            wire: ByteArray,
+            wireLength: Int,
+            packet: PooledBuffer?,
+            sample: Int?,
+            error: Throwable?,
+        ) {
+            onPacket(wire, wireLength, packet?.data?.copyOf(packet.length), sample, error)
+        }
+
         fun onPacket(
             wire: ByteArray,
             wireLength: Int,
@@ -69,7 +90,10 @@ class AudioStream(
         val control = bindAnyPort()
         dataSocket = data
         controlSocket = control
-        dataThread = Thread({ runData(data, listener) }, "airplay-audio-rx").apply {
+        dataThread = Thread({
+            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
+            runData(data, listener)
+        }, "airplay-audio-rx").apply {
             isDaemon = true
             start()
         }
@@ -94,7 +118,6 @@ class AudioStream(
         val packet = DatagramPacket(buffer, buffer.size)
         val aad = ByteArray(RTP_HEADER_LEN - 4)
         val nonce = ByteArray(12)
-        val plaintext = ByteArray(DATAGRAM_BYTES)
         val cipher = AirPlayAead(
             forEncryption = false,
             onFallback = { onDiagnostic("audio aead fell back to BouncyCastle: ${it.javaClass.simpleName}") },
@@ -143,6 +166,14 @@ class AudioStream(
                 buffer.copyInto(nonce, 4, sealedEnd, length)
                 val sample = readU32Be(buffer, 4)
 
+                val plainLengthExpected = sealedLength - TAG_LEN
+                val total = RTP_HEADER_LEN + plainLengthExpected
+                val pooled = if (total in 1..MediaBufferPools.AUDIO_BUCKET) {
+                    MediaBufferPools.audio.borrow(total)
+                } else {
+                    PooledBuffer.unowned(ByteArray(total.coerceAtLeast(RTP_HEADER_LEN)))
+                }
+                buffer.copyInto(pooled.data, 0, 0, RTP_HEADER_LEN)
                 val plainLength = try {
                     cipher.process(
                         key,
@@ -151,10 +182,11 @@ class AudioStream(
                         RTP_HEADER_LEN,
                         sealedLength,
                         aad,
-                        plaintext,
-                        0,
+                        pooled.data,
+                        RTP_HEADER_LEN,
                     )
                 } catch (error: Exception) {
+                    pooled.release()
                     val failureNumber = authenticationFailures.incrementAndGet()
                     if (failureNumber == 1) {
                         android.util.Log.w(
@@ -168,18 +200,14 @@ class AudioStream(
                     stats.processed()
                     continue
                 }
-                // onRtp queues this copy on the decoder thread. The reused plaintext
-                // buffer would be overwritten by the next datagram.
-                val rtp = ByteArray(RTP_HEADER_LEN + plainLength)
-                buffer.copyInto(rtp, 0, 0, RTP_HEADER_LEN)
-                plaintext.copyInto(rtp, RTP_HEADER_LEN, 0, plainLength)
+                pooled.length = RTP_HEADER_LEN + plainLength
                 val decryptedNumber = decryptedPackets.incrementAndGet()
                 if (decryptedNumber <= FIRST_PACKET_LOG_COUNT) {
                     android.util.Log.i(
                         TAG,
                         "audio stream type=$streamType packet=$decryptedNumber sample=$sample " +
                             "wireBytes=$length payloadBytes=$plainLength " +
-                            "payloadHead=${plaintext.toHexString(minOf(plainLength, 16))}",
+                            "payloadHead=${pooled.data.copyOfRange(RTP_HEADER_LEN, RTP_HEADER_LEN + minOf(plainLength, 16)).toHexString()}",
                     )
                 } else if (decryptedNumber % PACKET_LOG_INTERVAL == 0) {
                     android.util.Log.i(
@@ -188,12 +216,12 @@ class AudioStream(
                             "authFailures=${authenticationFailures.get()}",
                     )
                 }
-                listener.onPacket(buffer, length, rtp, sample, null)
+                listener.onPooledPacket(buffer, length, pooled, sample, null)
                 if (!started) {
                     started = true
                     listener.onStarted(sample)
                 }
-                listener.onRtp(rtp, sample)
+                listener.onPooledRtp(pooled, sample)
                 stats.processed()
             }
         } finally { stats.flush(ended = true) }

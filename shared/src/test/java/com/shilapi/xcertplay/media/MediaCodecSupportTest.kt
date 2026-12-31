@@ -22,6 +22,12 @@ class MediaCodecSupportTest {
         assertFalse(MediaCodecSupport.isRandomAccess(byteArrayOf(0, 0, 0, 1, 2, 1, 20), VideoCodec.H265))
     }
 
+    @Test fun annexBScanIgnoresAnIdrLeftPastTheLiveFrame() {
+        val staleTail = byteArrayOf(0, 0, 0, 1, 0x41, 0, 0, 0, 1, 0x65)
+        assertFalse(MediaCodecSupport.isRandomAccess(staleTail, VideoCodec.H264, 9))
+        assertTrue(MediaCodecSupport.isRandomAccess(staleTail, VideoCodec.H264, staleTail.size))
+    }
+
     @Test
     fun lengthPrefixedNalUnitsBecomeOneAnnexBBuffer() {
         val first = byteArrayOf(0x40, 0x01)
@@ -111,6 +117,37 @@ class MediaCodecSupportTest {
         }
         val nonIrapHevc = byteArrayOf(0, 0, 0, 3, 2, 1, 20)
         assertFalse(MediaCodecSupport.isRandomAccessLengthPrefixed(nonIrapHevc, VideoCodec.H265))
+    }
+
+    @Test fun writeAdtsFrameMatchesAdtsFrameByteForByte() {
+        val access = byteArrayOf(0x21, 0x10, 0x04, 0x60, 0x22, 0x00)
+        val direct = ByteBuffer.allocate(64)
+        val written = MediaCodecSupport.writeAdtsFrame(access, 0, access.size, 48_000, 2, direct)
+        direct.flip()
+        val actual = ByteArray(written)
+        direct.get(actual)
+        assertArrayEquals(MediaCodecSupport.adtsFrame(access, 48_000, 2), actual)
+    }
+
+    @Test fun rangedWriteAnnexBMatchesTheWholeBufferWrite() {
+        val first = byteArrayOf(0x65, 0x11)
+        val second = byteArrayOf(0x41, 0x22)
+        val avcc = byteArrayOf(0, 0, 0, first.size.toByte()) + first +
+            byteArrayOf(0, 0, 0, second.size.toByte()) + second
+        val padded = ByteArray(32)
+        avcc.copyInto(padded, 4)
+        val ranged = ByteBuffer.allocate(64)
+        val whole = ByteBuffer.allocate(64)
+        val rangedBytes = MediaCodecSupport.writeAnnexB(padded, 4, avcc.size, ranged)
+        val wholeBytes = MediaCodecSupport.writeAnnexB(avcc, whole)
+        assertEquals(wholeBytes, rangedBytes)
+        ranged.flip()
+        whole.flip()
+        val left = ByteArray(rangedBytes)
+        val right = ByteArray(wholeBytes)
+        ranged.get(left)
+        whole.get(right)
+        assertArrayEquals(right, left)
     }
 }
 

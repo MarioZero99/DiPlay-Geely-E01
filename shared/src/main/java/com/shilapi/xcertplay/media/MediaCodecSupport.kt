@@ -96,81 +96,91 @@ object MediaCodecSupport {
     }
 
     /** Direct zero-allocation write of Annex B stream into a target ByteBuffer. Returns bytes written, or -1 on overflow/malformed. */
-    fun writeAnnexB(lengthPrefixed: ByteArray, target: ByteBuffer): Int {
-        if (lengthPrefixed.size >= 4 &&
-            lengthPrefixed[0] == 0.toByte() &&
-            lengthPrefixed[1] == 0.toByte() &&
-            lengthPrefixed[2] == 0.toByte() &&
-            lengthPrefixed[3] == 1.toByte()
+    fun writeAnnexB(lengthPrefixed: ByteArray, target: ByteBuffer): Int =
+        writeAnnexB(lengthPrefixed, 0, lengthPrefixed.size, target)
+
+    /**
+     * Writes [length] bytes at [offset]. A pooled array is larger than the frame,
+     * and the tail must not be parsed as another NAL.
+     */
+    fun writeAnnexB(data: ByteArray, offset: Int, length: Int, target: ByteBuffer): Int {
+        if (offset < 0 || length < 0 || offset > data.size || length > data.size - offset) return -1
+        val end = offset + length
+        if (length >= 4 &&
+            data[offset] == 0.toByte() &&
+            data[offset + 1] == 0.toByte() &&
+            data[offset + 2] == 0.toByte() &&
+            data[offset + 3] == 1.toByte()
         ) {
-            if (lengthPrefixed.size > target.remaining()) return -1
-            target.put(lengthPrefixed)
-            return lengthPrefixed.size
+            if (length > target.remaining()) return -1
+            target.put(data, offset, length)
+            return length
         }
 
-        var inputOffset = 0
+        var inputOffset = offset
         var outputSize = 0
-        while (inputOffset + 4 <= lengthPrefixed.size) {
-            val length = readU32Be(lengthPrefixed, inputOffset)
+        while (inputOffset + 4 <= end) {
+            val nalLength = readU32Be(data, inputOffset)
             inputOffset += 4
-            if (length <= 0 || length > lengthPrefixed.size - inputOffset) return -1
-            if (length > Int.MAX_VALUE - outputSize - START_CODE.size) return -1
-            outputSize += START_CODE.size + length
-            inputOffset += length
+            if (nalLength <= 0 || nalLength > end - inputOffset) return -1
+            if (nalLength > Int.MAX_VALUE - outputSize - START_CODE.size) return -1
+            outputSize += START_CODE.size + nalLength
+            inputOffset += nalLength
         }
-        if (outputSize == 0 || inputOffset != lengthPrefixed.size) return -1
+        if (outputSize == 0 || inputOffset != end) return -1
         if (outputSize > target.remaining()) return -1
 
-        var offset = 0
-        while (offset + 4 <= lengthPrefixed.size) {
-            val length = readU32Be(lengthPrefixed, offset)
-            offset += 4
-            if (length <= 0 || offset + length > lengthPrefixed.size) break
+        var cursor = offset
+        while (cursor + 4 <= end) {
+            val nalLength = readU32Be(data, cursor)
+            cursor += 4
             target.put(START_CODE)
-            target.put(lengthPrefixed, offset, length)
-            offset += length
+            target.put(data, cursor, nalLength)
+            cursor += nalLength
         }
         return outputSize
     }
 
     /** IDR (AVC) or IRAP (HEVC) starts an independently decodable reference chain on length-prefixed bytes without intermediate conversion. */
-    fun isRandomAccessLengthPrefixed(nalus: ByteArray, codec: VideoCodec): Boolean {
-        if (nalus.size >= 4 &&
+    fun isRandomAccessLengthPrefixed(nalus: ByteArray, codec: VideoCodec, length: Int = nalus.size): Boolean {
+        val limit = length.coerceIn(0, nalus.size)
+        if (limit >= 4 &&
             nalus[0] == 0.toByte() &&
             nalus[1] == 0.toByte() &&
             nalus[2] == 0.toByte() &&
             nalus[3] == 1.toByte()
         ) {
-            return isRandomAccess(nalus, codec)
+            return isRandomAccess(nalus, codec, limit)
         }
         var offset = 0
-        while (offset + 4 <= nalus.size) {
-            val length = readU32Be(nalus, offset)
+        while (offset + 4 <= limit) {
+            val nalLength = readU32Be(nalus, offset)
             offset += 4
-            if (length <= 0 || offset + length > nalus.size) break
+            if (nalLength <= 0 || offset + nalLength > limit) break
             val header = nalus[offset].toInt() and 255
             if (codec == VideoCodec.H264 && header and 31 == 5) return true
-            if (codec == VideoCodec.H265 && length >= 2 &&
+            if (codec == VideoCodec.H265 && nalLength >= 2 &&
                 ((header shr 1) and 63) in 16..21) return true
-            offset += length
+            offset += nalLength
         }
         return false
     }
 
     /** IDR (AVC) or IRAP (HEVC) starts an independently decodable reference chain. */
-    fun isRandomAccess(annexB: ByteArray, codec: VideoCodec): Boolean {
+    fun isRandomAccess(annexB: ByteArray, codec: VideoCodec, length: Int = annexB.size): Boolean {
+        val limit = length.coerceIn(0, annexB.size)
         var cursor = 0
-        while (cursor + 3 < annexB.size) {
+        while (cursor + 3 < limit) {
             val prefix = when {
                 annexB[cursor] != 0.toByte() || annexB[cursor + 1] != 0.toByte() -> 0
                 annexB[cursor + 2] == 1.toByte() -> 3
                 annexB[cursor + 2] == 0.toByte() && annexB[cursor + 3] == 1.toByte() -> 4
                 else -> 0
             }
-            if (prefix > 0 && cursor + prefix < annexB.size) {
+            if (prefix > 0 && cursor + prefix < limit) {
                 val header = annexB[cursor + prefix].toInt() and 255
                 if (codec == VideoCodec.H264 && header and 31 == 5) return true
-                if (codec == VideoCodec.H265 && cursor + prefix + 1 < annexB.size &&
+                if (codec == VideoCodec.H265 && cursor + prefix + 1 < limit &&
                     (header shr 1) and 63 in 16..21) return true
                 cursor += prefix
             } else cursor++
@@ -181,18 +191,38 @@ object MediaCodecSupport {
 
     /** Wraps one raw AAC-LC access unit in an MPEG-4 ADTS frame. */
     fun adtsFrame(accessUnit: ByteArray, sampleRate: Int, channels: Int): ByteArray {
+        val buffer = ByteBuffer.allocate(accessUnit.size + 7)
+        val written = writeAdtsFrame(accessUnit, 0, accessUnit.size, sampleRate, channels, buffer)
+        if (written <= 0) return ByteArray(0)
+        val out = ByteArray(written)
+        buffer.flip()
+        buffer.get(out)
+        return out
+    }
+
+    /** Writes a 7-byte ADTS header and the access unit straight into a codec buffer. */
+    fun writeAdtsFrame(
+        data: ByteArray,
+        offset: Int,
+        length: Int,
+        sampleRate: Int,
+        channels: Int,
+        target: ByteBuffer,
+    ): Int {
+        if (offset < 0 || length < 0 || offset > data.size || length > data.size - offset) return -1
         val frequencyIndex = aacFrequencyIndex(sampleRate)
         val channelConfig = channels.coerceIn(1, 7)
-        val frameLength = accessUnit.size + 7
-        val header = ByteArray(7)
-        header[0] = 0xff.toByte()
-        header[1] = 0xf1.toByte()
-        header[2] = ((1 shl 6) or (frequencyIndex shl 2) or (channelConfig ushr 2)).toByte()
-        header[3] = (((channelConfig and 0x3) shl 6) or (frameLength ushr 11)).toByte()
-        header[4] = ((frameLength ushr 3) and 0xff).toByte()
-        header[5] = (((frameLength and 0x7) shl 5) or 0x1f).toByte()
-        header[6] = 0xfc.toByte()
-        return header + accessUnit
+        val frameLength = length + 7
+        if (frameLength > target.remaining()) return -1
+        target.put(0xff.toByte())
+        target.put(0xf1.toByte())
+        target.put(((1 shl 6) or (frequencyIndex shl 2) or (channelConfig ushr 2)).toByte())
+        target.put((((channelConfig and 0x3) shl 6) or (frameLength ushr 11)).toByte())
+        target.put(((frameLength ushr 3) and 0xff).toByte())
+        target.put((((frameLength and 0x7) shl 5) or 0x1f).toByte())
+        target.put(0xfc.toByte())
+        target.put(data, offset, length)
+        return frameLength
     }
 
     /** Extracts one RFC 3640 AAC access unit from an RTP payload. */

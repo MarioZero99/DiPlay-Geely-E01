@@ -8,6 +8,7 @@ import android.media.MediaCodec
 import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Build
+import android.os.Process
 import android.view.Surface
 import androidx.annotation.RequiresApi
 import com.shilapi.xcertplay.DiagLog
@@ -187,8 +188,19 @@ class AndroidMediaSink(    surface: Surface? = null,
     }
 
     override fun onVideoFrame(type: Int, naluBytes: ByteArray) {
-        deliverToObserver(type, naluBytes)
-        videoDecoder(type).submit(naluBytes)
+        submitVideo(type, PooledBuffer.unowned(naluBytes))
+    }
+
+    override fun onVideoFrame(type: Int, frame: PooledBuffer) {
+        submitVideo(type, frame)
+    }
+
+    private fun submitVideo(type: Int, frame: PooledBuffer) {
+        if (type == SCREEN_TYPE_MAIN) {
+            val observer = synchronized(observerLock) { mainVideoObserver }
+            if (observer != null) invokeObserver(observer, type, frame.data.copyOf(frame.length))
+        }
+        videoDecoder(type).submit(frame)
     }
 
     /**
@@ -247,7 +259,11 @@ class AndroidMediaSink(    surface: Surface? = null,
     }
 
     override fun onAudioRtp(type: Int, format: AudioFormat, rtp: ByteArray, sample: Int) {
-        audioRenderer(type, format).submit(rtp, sample)
+        audioRenderer(type, format).submit(PooledBuffer.unowned(rtp), sample)
+    }
+
+    override fun onAudioRtp(type: Int, format: AudioFormat, packet: PooledBuffer, sample: Int) {
+        audioRenderer(type, format).submit(packet, sample)
     }
 
     override fun onAudioStopped(type: Int) {
@@ -385,9 +401,9 @@ private class VideoDecoder(
         queue.offer(VideoJob.Config(codec, codecData))
     }
 
-    fun submit(nalus: ByteArray) {
-        stats.onReceived(nalus.size)
-        queue.offer(VideoJob.Frame(nalus))
+    fun submit(frame: PooledBuffer) {
+        stats.onReceived(frame.length)
+        queue.offer(VideoJob.Frame(frame.data, length = frame.length, pooled = frame))
     }
 
     fun setSurface(surface: Surface?, applied: (Boolean) -> Unit = {}) {
@@ -402,6 +418,7 @@ private class VideoDecoder(
     }
 
     private fun run() {
+        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY) }
         try {
             while (running) {
                 val job = queue.poll(5)
@@ -409,10 +426,14 @@ private class VideoDecoder(
                     when (job) {
                         is VideoJob.Config -> configureDecoder(job)
                         is VideoJob.Frame -> {
-                            if (System.nanoTime() - job.receivedNs > MAX_FRAME_AGE_NS) {
-                                queue.discardFrames()
-                                recover("video backlog exceeded 250 ms")
-                            } else feed(job.nalus)
+                            try {
+                                if (System.nanoTime() - job.receivedNs > MAX_FRAME_AGE_NS) {
+                                    queue.discardFrames()
+                                    recover("video backlog exceeded 250 ms")
+                                } else feed(job)
+                            } finally {
+                                job.release()
+                            }
                         }
                         is VideoJob.SurfaceChanged -> changeSurface(job.surface, job.applied)
                         is VideoJob.Resync -> recover("video queue overflow")
@@ -432,6 +453,7 @@ private class VideoDecoder(
         } catch (_: InterruptedException) {
             // Worker shut down.
         } finally {
+            queue.discardFrames()
             releaseDecoder()
         }
     }
@@ -619,11 +641,13 @@ private class VideoDecoder(
         applied(ok)
     }
 
-    private fun feed(nalus: ByteArray) {
+    private fun feed(frame: VideoJob.Frame) {
+        val nalus = frame.nalus
+        val length = frame.length
         val config = lastConfig ?: return
         if (outputSurface == null) return
-        if (nalus.isEmpty()) { recover("invalid video access unit"); return }
-        if (!referenceChain.accepts(nalus, config.codec)) {
+        if (length <= 0) { recover("invalid video access unit"); return }
+        if (!referenceChain.accepts(nalus, config.codec, length)) {
             requestKeyFrameIfDue()
             return
         }
@@ -639,8 +663,8 @@ private class VideoDecoder(
             }
             DiagLog.i(
                 TAG,
-                "video decoder first input avcc=${nalus.size} " +
-                    "head=${nalus.take(16).joinToString("") { "%02x".format(it.toInt() and 0xff) }}",
+                "video decoder first input avcc=$length " +
+                    "head=${nalus.take(minOf(16, length)).joinToString("") { "%02x".format(it.toInt() and 0xff) }}",
             )
         }
         val index = VideoInputPump.acquire(
@@ -652,7 +676,7 @@ private class VideoDecoder(
         val input = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) codec.getInputBuffer(index) else codec.inputBuffers[index]
         checkNotNull(input) { "Decoder input buffer unavailable" }
         input.clear()
-        val written = MediaCodecSupport.writeAnnexB(nalus, input)
+        val written = MediaCodecSupport.writeAnnexB(nalus, 0, length, input)
         if (written > 0) {
             codec.queueInputBuffer(index, 0, written, System.nanoTime() / 1000, 0)
             referenceChain.onQueued()
@@ -793,7 +817,7 @@ private fun MediaFormat.intOrNull(key: String): Int? =
     }
 
 /** Decodes AAC-LC/Opus to PCM and plays it, or plays wired LPCM directly. */
-private class AudioRenderer(
+internal class AudioRenderer(
     val format: AudioFormat,
     private val advancedAudioChannelMapping: Boolean,
     private val navigationStreamType: Int,
@@ -801,7 +825,7 @@ private class AudioRenderer(
     private val isWireless: Boolean,
     private val report: (String) -> Unit,
 ) : Closeable {
-    private data class AudioPacket(val rtp: ByteArray, val sample: Int)
+    private class AudioPacket(val buffer: PooledBuffer, val sample: Int)
 
     private val queue = LinkedBlockingQueue<AudioPacket>(MAX_QUEUED_PACKETS)
     @Volatile private var running = true
@@ -867,7 +891,7 @@ private class AudioRenderer(
         thread.start()
     }
 
-    fun submit(rtp: ByteArray, sample: Int) {
+    fun submit(packet: PooledBuffer, sample: Int) {
         if (started) {
             packetsReceived.incrementAndGet()
             val now = System.nanoTime()
@@ -875,7 +899,8 @@ private class AudioRenderer(
             val previous = lastArrivalNs.getAndSet(now)
             if (previous != 0L) maxArrivalGapMs.accumulateAndGet((now - previous) / 1_000_000L, ::maxOf)
         }
-        if (!started || !queue.offer(AudioPacket(rtp, sample))) {
+        if (!started || !queue.offer(AudioPacket(packet, sample))) {
+            packet.release()
             if (started) packetsDropped.incrementAndGet()
             if (started && !droppedPacketsLogged) {
                 droppedPacketsLogged = true
@@ -887,10 +912,11 @@ private class AudioRenderer(
 
     override fun close() {
         running = false
-        thread.interrupt()
+        if (thread.isAlive) thread.interrupt() else drainPackets()
     }
 
     private fun run() {
+        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
         try {
             when (format.codec) {
                 AudioCodecKind.AAC_LC -> configureCodec(MediaFormat.MIMETYPE_AUDIO_AAC)
@@ -925,7 +951,13 @@ private class AudioRenderer(
                             "target=$target queue=$queued holdMs=$holdMs inSilencePadding=$inSilencePadding",
                     )
                 }
-                queue.poll(AUDIO_POLL_MILLIS, TimeUnit.MILLISECONDS)?.let(::handle)
+                queue.poll(AUDIO_POLL_MILLIS, TimeUnit.MILLISECONDS)?.let { packet ->
+                    try {
+                        handle(packet)
+                    } finally {
+                        packet.buffer.release()
+                    }
+                }
                 // Output becomes ready asynchronously, including after the last packet of a burst.
                 // Waiting for the next UDP packet can strand decoded sound for hundreds of ms.
                 codec?.let(::drainCodec)
@@ -942,6 +974,14 @@ private class AudioRenderer(
         } finally {
             runCatching { logStatsIfDue(force = true) }
             release()
+            drainPackets()
+        }
+    }
+
+    private fun drainPackets() {
+        while (true) {
+            val packet = queue.poll() ?: break
+            packet.buffer.release()
         }
     }
 
@@ -1165,41 +1205,42 @@ private class AudioRenderer(
             .array()
 
     private fun handle(packet: AudioPacket) {
-        val rtp = packet.rtp
+        val data = packet.buffer.data
+        val payloadOffset = 12
+        val payloadLength = (packet.buffer.length - payloadOffset).coerceAtLeast(0)
         val timestampUs = sampleTimestampUs(packet.sample)
         when (format.codec) {
-            AudioCodecKind.LPCM -> writePcm(byteSwapS16(rtp.copyOfRange(12, rtp.size)))
+            AudioCodecKind.LPCM -> {
+                byteSwapS16(data, payloadOffset, payloadLength)
+                writePcm(data, payloadOffset, payloadLength)
+            }
             AudioCodecKind.AAC_LC -> {
-                val accessUnit = rtp.copyOfRange(12, rtp.size)
-                if (accessUnit.isNotEmpty()) {
+                if (payloadLength > 0) {
                     if (!firstAacPayloadLogged) {
                         firstAacPayloadLogged = true
+                        val headEnd = payloadOffset + minOf(payloadLength, 16)
                         DiagLog.i(
                             TAG,
-                            "audio AAC access unit bytes=${accessUnit.size} " +
-                                "head=${accessUnit.copyOf(minOf(accessUnit.size, 16)).toHexString()}",
+                            "audio AAC access unit bytes=$payloadLength " +
+                                "head=${data.copyOfRange(payloadOffset, headEnd).toHexString()}",
                         )
                     }
-                    feedCodec(
-                        MediaCodecSupport.adtsFrame(accessUnit, format.sampleRate, format.channels),
-                        timestampUs,
-                    )
+                    feedAdts(data, payloadOffset, payloadLength, timestampUs)
                 }
             }
             AudioCodecKind.OPUS -> {
-                val accessUnit = rtp.copyOfRange(12, rtp.size)
-                if (accessUnit.size < MIN_OPUS_PACKET_BYTES) {
+                if (payloadLength < MIN_OPUS_PACKET_BYTES) {
                     if (!firstOpusShortPacketLogged) {
                         firstOpusShortPacketLogged = true
                         DiagLog.i(
                             TAG,
-                            "audio Opus skipping short packet bytes=${accessUnit.size} " +
-                                "head=${accessUnit.toHexString()}",
+                            "audio Opus skipping short packet bytes=$payloadLength " +
+                                "head=${data.copyOfRange(payloadOffset, payloadOffset + payloadLength).toHexString()}",
                         )
                     }
                     return
                 }
-                feedCodec(accessUnit, timestampUs)
+                feedCodec(data, payloadOffset, payloadLength, timestampUs)
             }
         }
     }
@@ -1207,18 +1248,39 @@ private class AudioRenderer(
     private fun sampleTimestampUs(sample: Int): Long =
         (sample.toLong() and 0xffff_ffffL) * 1_000_000L / format.sampleRate
 
-    private fun feedCodec(payload: ByteArray, presentationTimeUs: Long) {
+    private fun feedAdts(data: ByteArray, offset: Int, length: Int, presentationTimeUs: Long) {
         val codec = codec ?: return
         val index = codec.dequeueInputBuffer(INPUT_TIMEOUT_US)
         if (index < 0) {
+            noteInputDropped()
+            return
+        }
+        @Suppress("DEPRECATION")
+        val input = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            codec.getInputBuffer(index)
+        } else {
+            codec.inputBuffers[index]
+        }
+        if (input == null) return
+        input.clear()
+        val written = MediaCodecSupport.writeAdtsFrame(
+            data, offset, length, format.sampleRate, format.channels, input,
+        )
+        if (written > 0) {
+            codec.queueInputBuffer(index, 0, written, presentationTimeUs, 0)
+            noteInputQueued(data, offset, length)
+        } else {
+            codec.queueInputBuffer(index, 0, 0, 0, 0)
             inputDropped++
-            if (inputDropped == 1) {
-                DiagLog.w(
-                    TAG,
-                    "audio decoder input unavailable codec=${format.codec} " +
-                        "queued=$inputQueued dropped=$inputDropped",
-                )
-            }
+        }
+        drainCodec(codec)
+    }
+
+    private fun feedCodec(data: ByteArray, offset: Int, length: Int, presentationTimeUs: Long) {
+        val codec = codec ?: return
+        val index = codec.dequeueInputBuffer(INPUT_TIMEOUT_US)
+        if (index < 0) {
+            noteInputDropped()
             return
         }
         @Suppress("DEPRECATION")
@@ -1228,23 +1290,39 @@ private class AudioRenderer(
             codec.inputBuffers[index]
         } ?: return
         input.clear()
-        if (payload.size <= input.remaining()) {
-            input.put(payload)
-            codec.queueInputBuffer(index, 0, payload.size, presentationTimeUs, 0)
-            inputQueued++
-            if (!firstInputQueuedLogged) {
-                firstInputQueuedLogged = true
-                DiagLog.i(
-                    TAG,
-                    "audio decoder first input codec=${format.codec} bytes=${payload.size} " +
-                        "head=${payload.copyOf(minOf(payload.size, 16)).toHexString()}",
-                )
-            }
+        if (length <= input.remaining()) {
+            input.put(data, offset, length)
+            codec.queueInputBuffer(index, 0, length, presentationTimeUs, 0)
+            noteInputQueued(data, offset, length)
         } else {
             codec.queueInputBuffer(index, 0, 0, 0, 0)
             inputDropped++
         }
         drainCodec(codec)
+    }
+
+    private fun noteInputDropped() {
+        inputDropped++
+        if (inputDropped == 1) {
+            DiagLog.w(
+                TAG,
+                "audio decoder input unavailable codec=${format.codec} " +
+                    "queued=$inputQueued dropped=$inputDropped",
+            )
+        }
+    }
+
+    private fun noteInputQueued(data: ByteArray, offset: Int, length: Int) {
+        inputQueued++
+        if (!firstInputQueuedLogged) {
+            firstInputQueuedLogged = true
+            val head = minOf(length, 16)
+            DiagLog.i(
+                TAG,
+                "audio decoder first input codec=${format.codec} bytes=$length " +
+                    "head=${data.copyOfRange(offset, offset + head).toHexString()}",
+            )
+        }
     }
 
     private fun drainCodec(codec: MediaCodec) {
@@ -1531,13 +1609,15 @@ private class AudioRenderer(
         }
     }
 
-    private fun byteSwapS16(source: ByteArray): ByteArray {
-        for (index in 0 until source.size - 1 step 2) {
+    private fun byteSwapS16(source: ByteArray, offset: Int, length: Int) {
+        val end = offset + length - 1
+        var index = offset
+        while (index < end) {
             val tmp = source[index]
             source[index] = source[index + 1]
             source[index + 1] = tmp
+            index += 2
         }
-        return source
     }
 
     @Synchronized

@@ -4,10 +4,53 @@ import android.view.Surface
 import com.shilapi.xcertplay.airplay.VideoCodec
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 internal sealed interface VideoJob {
     data class Config(val codec: VideoCodec, val codecData: ByteArray) : VideoJob
-    data class Frame(val nalus: ByteArray, val receivedNs: Long = System.nanoTime()) : VideoJob
+    data class Frame(
+        val nalus: ByteArray,
+        val receivedNs: Long = System.nanoTime(),
+        val length: Int = nalus.size,
+        val pooled: PooledBuffer? = null,
+    ) : VideoJob {
+        private val claim = AtomicInteger(QUEUED)
+
+        /** Decoder dequeued this frame and now owns [pooled]. */
+        fun claimForDecoder(): Boolean = claim.compareAndSet(QUEUED, DECODER)
+
+        /**
+         * Discard won the frame while it was still queued.
+         * A frame the decoder already claimed stays with the decoder.
+         */
+        fun releaseIfStillQueued(): Boolean {
+            if (!claim.compareAndSet(QUEUED, RELEASED)) return false
+            pooled?.release()
+            return true
+        }
+
+        fun release() {
+            while (true) {
+                when (claim.get()) {
+                    RELEASED -> return
+                    QUEUED -> if (claim.compareAndSet(QUEUED, RELEASED)) {
+                        pooled?.release()
+                        return
+                    }
+                    else -> if (claim.compareAndSet(DECODER, RELEASED)) {
+                        pooled?.release()
+                        return
+                    }
+                }
+            }
+        }
+
+        private companion object {
+            const val QUEUED = 0
+            const val DECODER = 1
+            const val RELEASED = 2
+        }
+    }
     data class SurfaceChanged(
         val surface: Surface?,
         val applied: (Boolean) -> Unit = {},
@@ -20,8 +63,8 @@ internal class VideoReferenceChain {
     var needsKeyFrame = true
         private set
     fun reset() { needsKeyFrame = true }
-    fun accepts(bytes: ByteArray, codec: VideoCodec): Boolean =
-        !needsKeyFrame || MediaCodecSupport.isRandomAccessLengthPrefixed(bytes, codec)
+    fun accepts(bytes: ByteArray, codec: VideoCodec, length: Int = bytes.size): Boolean =
+        !needsKeyFrame || MediaCodecSupport.isRandomAccessLengthPrefixed(bytes, codec, length)
     fun onQueued() { needsKeyFrame = false }
 }
 
@@ -37,13 +80,16 @@ internal class VideoDecodeQueue(
 
     @Synchronized fun offer(job: VideoJob) {
         if (job is VideoJob.Frame) {
-            val frameBytes = job.nalus.size.toLong()
+            val frameBytes = job.length.toLong()
             if (queuedFrames >= maxFrames || queuedBytes + frameBytes > maxBytes) {
                 discardFrames()
                 jobs.offer(VideoJob.Resync)
             }
             // A single oversized frame is also a lost reference chain.
-            if (frameBytes > maxBytes) return
+            if (frameBytes > maxBytes) {
+                job.release()
+                return
+            }
             queuedFrames++
             queuedBytes += frameBytes
         }
@@ -54,6 +100,7 @@ internal class VideoDecodeQueue(
         val iterator = jobs.iterator()
         while (iterator.hasNext()) {
             val item = iterator.next()
+            if (item is VideoJob.Frame) item.releaseIfStillQueued()
             if (item is VideoJob.Frame || item is VideoJob.Resync) iterator.remove()
         }
         queuedFrames = 0
@@ -61,14 +108,19 @@ internal class VideoDecodeQueue(
     }
 
     fun poll(timeoutMillis: Long): VideoJob? {
-        val job = jobs.poll(timeoutMillis, TimeUnit.MILLISECONDS) ?: return null
-        synchronized(this) {
-            if (job is VideoJob.Frame) {
-                queuedFrames = maxOf(0, queuedFrames - 1)
-                queuedBytes = maxOf(0L, queuedBytes - job.nalus.size)
+        var wait = timeoutMillis
+        while (true) {
+            val job = jobs.poll(wait, TimeUnit.MILLISECONDS) ?: return null
+            wait = 0
+            if (job is VideoJob.Frame && !job.claimForDecoder()) continue
+            synchronized(this) {
+                if (job is VideoJob.Frame) {
+                    queuedFrames = maxOf(0, queuedFrames - 1)
+                    queuedBytes = maxOf(0L, queuedBytes - job.length)
+                }
             }
+            return job
         }
-        return job
     }
 }
 

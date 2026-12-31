@@ -3,6 +3,8 @@ package com.shilapi.xcertplay.media
 import com.shilapi.xcertplay.airplay.VideoCodec
 import org.junit.Assert.*
 import org.junit.Test
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicInteger
 
 class VideoDecodeQueueTest {
     @Test fun aSurfaceChangeKeepsItsCallback() {
@@ -104,6 +106,60 @@ class VideoDecodeQueueTest {
         val polled = queue.poll(0) as VideoJob.Frame
         assertEquals(20, polled.nalus.size)
         assertNull(queue.poll(0))
+    }
+
+    @Test fun discardDoesNotRecycleAFrameTheDecoderAlreadyOwns() {
+        val pool = ByteBufferPool(listOf(ByteBufferPool.Bucket(32, 2)))
+        val owned = pool.borrow(8)
+        val queue = VideoDecodeQueue()
+        queue.offer(VideoJob.Frame(owned.data, length = 8, pooled = owned))
+        val polled = queue.poll(0) as VideoJob.Frame
+        queue.discardFrames()
+        val during = pool.borrow(8)
+        assertNotSame(owned.data, during.data)
+        polled.release()
+        assertSame(owned.data, pool.borrow(8).data)
+    }
+
+    @Test fun discardReturnsAFrameThatIsStillQueued() {
+        val pool = ByteBufferPool(listOf(ByteBufferPool.Bucket(32, 2)))
+        val queued = pool.borrow(8)
+        val queue = VideoDecodeQueue()
+        queue.offer(VideoJob.Frame(queued.data, length = 8, pooled = queued))
+        queue.discardFrames()
+        assertNull(queue.poll(0))
+        assertSame(queued.data, pool.borrow(8).data)
+    }
+
+    @Test fun discardAndPollDoNotShareOneBuffer() {
+        val pool = ByteBufferPool(listOf(ByteBufferPool.Bucket(64, 8)))
+        val queue = VideoDecodeQueue(maxFrames = 4, maxBytes = 10_000)
+        val failures = AtomicInteger()
+        val start = CountDownLatch(1)
+        val decoder = Thread {
+            start.await()
+            repeat(300) {
+                val job = queue.poll(5) as? VideoJob.Frame
+                if (job != null) {
+                    val mark = job.nalus[0]
+                    repeat(30) {
+                        if (job.nalus[0] != mark) failures.incrementAndGet()
+                    }
+                    job.release()
+                }
+            }
+        }
+        decoder.start()
+        start.countDown()
+        repeat(300) { index ->
+            val buf = pool.borrow(16)
+            val mark = (index and 0x7f).toByte()
+            buf.data[0] = mark
+            queue.offer(VideoJob.Frame(buf.data, length = 16, pooled = buf))
+            if (index % 2 == 0) queue.discardFrames()
+        }
+        decoder.join(3_000)
+        assertEquals(0, failures.get())
     }
 
     @Test fun pollDoesNotHoldLockDuringBlockingWait() {

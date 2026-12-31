@@ -1,6 +1,9 @@
 package com.shilapi.xcertplay.airplay
 
+import android.os.Process
 import android.util.Log
+import com.shilapi.xcertplay.media.MediaBufferPools
+import com.shilapi.xcertplay.media.PooledBuffer
 import java.io.Closeable
 import java.io.InputStream
 import java.net.InetAddress
@@ -24,6 +27,13 @@ class ScreenStream(private val key: ByteArray, private val onDiagnostic: (String
         fun onCodec(codec: VideoCodec) {}
         fun onConfig(codecData: ByteArray) {}
         fun onFrame(naluBytes: ByteArray) {}
+
+        /** Takes ownership of [frame]. The default copies the used bytes and releases it. */
+        fun onPooledFrame(frame: PooledBuffer) {
+            val copy = frame.data.copyOf(frame.length)
+            frame.release()
+            onFrame(copy)
+        }
         fun onClosed(cause: Throwable?) {}
     }
 
@@ -50,7 +60,10 @@ class ScreenStream(private val key: ByteArray, private val onDiagnostic: (String
         bound.reuseAddress = true
         bound.bind(InetSocketAddress(InetAddress.getByName("::"), 0))
         server = bound
-        thread = Thread({ accept(bound) }, "airplay-screen").apply { isDaemon = true; start() }
+        thread = Thread({
+            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY) }
+            accept(bound)
+        }, "airplay-screen").apply { isDaemon = true; start() }
         return bound.localPort
     }
 
@@ -119,9 +132,19 @@ class ScreenStream(private val key: ByteArray, private val onDiagnostic: (String
                 // next read, and VideoDecodeQueue keeps the returned bytes on the
                 // decoder thread. A frame shorter than the tag is copied for the same
                 // reason: handing back bodyBuffer would let the next frame overwrite it.
-                val payload = if (bodyLength >= ScreenCodec.TAG_SIZE) {
+                val plainLength = if (bodyLength >= ScreenCodec.TAG_SIZE) {
+                    bodyLength - ScreenCodec.TAG_SIZE
+                } else {
+                    bodyLength.coerceAtLeast(0)
+                }
+                val payload = if (plainLength > MediaBufferPools.VIDEO_MAX) {
+                    PooledBuffer.unowned(ByteArray(plainLength))
+                } else {
+                    MediaBufferPools.video.borrow(plainLength)
+                }
+                try {
                     val start = System.nanoTime()
-                    ScreenCodec.decryptFrame(
+                    val written = ScreenCodec.decryptFrameInto(
                         key,
                         frameCounter.get(),
                         header,
@@ -129,21 +152,24 @@ class ScreenStream(private val key: ByteArray, private val onDiagnostic: (String
                         bodyLength,
                         frameCipher,
                         frameNonce,
-                    ).also {
-                        stats.decrypted(System.nanoTime() - start, bodyLength)
-                        frameCounter.incrementAndGet()
-                    }
-                } else {
-                    body.copyOf(bodyLength)
-                }
-                if (firstFrameLogged.compareAndSet(false, true)) {
-                    Log.i(
-                        TAG,
-                        "video first decrypted frame sealed=$bodyLength plain=${payload.size} " +
-                        "aead=${frameCipher.path} head=${payload.hexPrefix(16)}",
+                        payload.data,
                     )
+                    stats.decrypted(System.nanoTime() - start, bodyLength)
+                    if (bodyLength >= ScreenCodec.TAG_SIZE) frameCounter.incrementAndGet()
+                    payload.length = written.coerceAtLeast(0)
+                    ScreenCodec.lengthPrefixedToAnnexB(payload.data, payload.length)
+                    if (firstFrameLogged.compareAndSet(false, true)) {
+                        Log.i(
+                            TAG,
+                            "video first decrypted frame sealed=$bodyLength plain=${payload.length} " +
+                            "aead=${frameCipher.path} head=${payload.data.hexPrefix(minOf(16, payload.length))}",
+                        )
+                    }
+                    listener.onPooledFrame(payload)
+                } catch (error: Exception) {
+                    payload.release()
+                    throw error
                 }
-                listener.onFrame(ScreenCodec.lengthPrefixedToAnnexB(payload))
             }
             OP_VIDEO_CONFIG -> {
                 val exact = body.copyOf(bodyLength)
@@ -178,6 +204,8 @@ class ScreenStream(private val key: ByteArray, private val onDiagnostic: (String
         fun configureSocket(sock: Socket) {
             runCatching { sock.tcpNoDelay = true }
             runCatching { sock.receiveBufferSize = VIDEO_RECEIVE_BUFFER_BYTES }
+            // DSCP CS4 / WMM AC_VI. Wired links ignore this field.
+            runCatching { sock.trafficClass = 0x80 }
         }
 
         /**
@@ -215,10 +243,28 @@ object ScreenCodec {
         nonce: ByteArray,
     ): ByteArray {
         if (bodyLength < TAG_SIZE) return body.copyOf(bodyLength.coerceAtLeast(0))
-        AirPlayCrypto.nonce64Into(counter, nonce)
         val output = ByteArray(bodyLength - TAG_SIZE)
-        val written = cipher.process(key, nonce, body, 0, bodyLength, header, output, 0)
-        return if (written == output.size) output else output.copyOf(written)
+        val written = decryptFrameInto(key, counter, header, body, bodyLength, cipher, nonce, output)
+        return if (written == output.size) output else output.copyOf(written.coerceAtLeast(0))
+    }
+
+    internal fun decryptFrameInto(
+        key: ByteArray,
+        counter: Long,
+        header: ByteArray,
+        body: ByteArray,
+        bodyLength: Int,
+        cipher: AirPlayAead,
+        nonce: ByteArray,
+        output: ByteArray,
+    ): Int {
+        if (bodyLength < TAG_SIZE) {
+            val count = bodyLength.coerceIn(0, output.size)
+            if (count > 0) body.copyInto(output, 0, 0, count)
+            return count
+        }
+        AirPlayCrypto.nonce64Into(counter, nonce)
+        return cipher.process(key, nonce, body, 0, bodyLength, header, output, 0)
     }
 
     /**
@@ -227,26 +273,27 @@ object ScreenCodec {
      * The payload is left untouched unless every length-prefixed NAL is valid, so malformed
      * input keeps its original bytes for the normal decoder error path.
      */
-    fun lengthPrefixedToAnnexB(payload: ByteArray): ByteArray {
-        if (payload.size < 4 || payload.startsWithStartCode()) return payload
+    fun lengthPrefixedToAnnexB(payload: ByteArray, length: Int = payload.size): ByteArray {
+        val limit = length.coerceIn(0, payload.size)
+        if (limit < 4 || payload.startsWithStartCode(limit)) return payload
 
         var offset = 0
-        while (offset + 4 <= payload.size) {
-            val length = readU32Be(payload, offset)
+        while (offset + 4 <= limit) {
+            val nalLength = readU32Be(payload, offset)
             offset += 4
-            if (length <= 0 || offset + length > payload.size) return payload
-            offset += length
+            if (nalLength <= 0 || offset + nalLength > limit) return payload
+            offset += nalLength
         }
-        if (offset != payload.size) return payload
+        if (offset != limit) return payload
 
         offset = 0
-        while (offset + 4 <= payload.size) {
-            val length = readU32Be(payload, offset)
+        while (offset + 4 <= limit) {
+            val nalLength = readU32Be(payload, offset)
             payload[offset] = 0
             payload[offset + 1] = 0
             payload[offset + 2] = 0
             payload[offset + 3] = 1
-            offset += 4 + length
+            offset += 4 + nalLength
         }
         return payload
     }
@@ -276,8 +323,8 @@ object ScreenCodec {
     const val TAG_SIZE = 16
 }
 
-private fun ByteArray.startsWithStartCode(): Boolean =
-    size >= 4 &&
+private fun ByteArray.startsWithStartCode(limit: Int = size): Boolean =
+    limit >= 4 &&
         this[0] == 0.toByte() &&
         this[1] == 0.toByte() &&
         this[2] == 0.toByte() &&

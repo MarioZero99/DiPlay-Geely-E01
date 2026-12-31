@@ -59,6 +59,12 @@ internal class FlyTextureMirror(
     private var onBroken: (() -> Unit)? = null
     private var frameLogged = false
     private var lastSlowLogMs = 0L
+    private var boundWindow: EGLSurface? = null
+    private var viewportWindow: EGLSurface? = null
+    private var viewportWidth = -1
+    private var viewportHeight = -1
+    private var filterWindow: EGLSurface? = null
+    private var nearestFilter = false
     private val timingWindow = MirrorTimingWindow()
     private val frameGate = FlyMirrorFrameGate()
     private val watchdog: Runnable = Runnable {
@@ -161,22 +167,7 @@ internal class FlyTextureMirror(
             fail("egl", onBroken)
             return
         }
-        val attributes = intArrayOf(
-            EGL14.EGL_RED_SIZE, 8,
-            EGL14.EGL_GREEN_SIZE, 8,
-            EGL14.EGL_BLUE_SIZE, 8,
-            EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
-            EGL14.EGL_NONE,
-        )
-        val configs = arrayOfNulls<EGLConfig>(1)
-        val configCount = IntArray(1)
-        if (!EGL14.eglChooseConfig(eglDisplay, attributes, 0, configs, 0, 1, configCount, 0) ||
-            configCount[0] <= 0
-        ) {
-            fail("egl", onBroken)
-            return
-        }
-        val config = configs[0] ?: run {
+        val config = chooseConfig(eglDisplay) ?: run {
             fail("egl", onBroken)
             return
         }
@@ -224,6 +215,8 @@ internal class FlyTextureMirror(
             fail("egl", onBroken)
             return
         }
+        bindStaticGlState()
+        boundWindow = centerWindow
         val texture = SurfaceTexture(textureId)
         texture.setDefaultBufferSize(FRAME_WIDTH, FRAME_HEIGHT)
         texture.setOnFrameAvailableListener({ onFrameAvailable() }, handler)
@@ -276,10 +269,8 @@ internal class FlyTextureMirror(
             return
         }
         val startedNs = System.nanoTime()
-        val centerCurrent = EGL14.eglMakeCurrent(eglDisplay, centerWindow, centerWindow, eglContext)
-        if (!centerCurrent &&
-            !EGL14.eglMakeCurrent(eglDisplay, clusterWindow, clusterWindow, eglContext)
-        ) {
+        val centerCurrent = makeCurrent(eglDisplay, centerWindow, eglContext)
+        if (!centerCurrent && !makeCurrent(eglDisplay, clusterWindow, eglContext)) {
             if (frameGate.noteFault()) {
                 onBroken?.invoke()
             }
@@ -299,12 +290,15 @@ internal class FlyTextureMirror(
         var swapCenterUs = 0L
         if (centerCurrent) {
             val tDrawC = System.nanoTime()
-            draw(centerWidth, centerHeight, quadTexCoords)
+            draw(centerWindow, centerWidth, centerHeight, quadTexCoords)
             val tSwapC = System.nanoTime()
             drawCenterUs = (tSwapC - tDrawC) / 1_000L
             val centerShown = EGL14.eglSwapBuffers(eglDisplay, centerWindow)
             swapCenterUs = (System.nanoTime() - tSwapC) / 1_000L
-            if (!centerShown) failed = true
+            if (!centerShown) {
+                failed = true
+                boundWindow = null
+            }
         }
         val cropPending = pendingClusterCrop != null
         var clusterShown = false
@@ -312,7 +306,7 @@ internal class FlyTextureMirror(
         var drawClusterUs = 0L
         var swapClusterUs = 0L
         if (frameGate.shouldDrawCluster(android.os.SystemClock.uptimeMillis(), cropPending)) {
-            if (!EGL14.eglMakeCurrent(eglDisplay, clusterWindow, clusterWindow, eglContext)) {
+            if (!makeCurrent(eglDisplay, clusterWindow, eglContext)) {
                 failed = true
             } else {
                 clusterDrawn = true
@@ -324,7 +318,7 @@ internal class FlyTextureMirror(
                     clusterTexCoords.position(0)
                 }
                 val tDrawK = System.nanoTime()
-                draw(clusterWidth, clusterHeight, clusterTexCoords)
+                draw(clusterWindow, clusterWidth, clusterHeight, clusterTexCoords)
                 val tSwapK = System.nanoTime()
                 drawClusterUs = (tSwapK - tDrawK) / 1_000L
                 clusterShown = EGL14.eglSwapBuffers(eglDisplay, clusterWindow)
@@ -333,6 +327,7 @@ internal class FlyTextureMirror(
                     frameGate.noteClusterDrawn(android.os.SystemClock.uptimeMillis())
                 } else {
                     failed = true
+                    boundWindow = null
                 }
             }
         }
@@ -374,25 +369,85 @@ internal class FlyTextureMirror(
         }
     }
 
-    private fun draw(width: Int, height: Int, texCoords: FloatBuffer) {
+    private fun draw(window: EGLSurface, width: Int, height: Int, texCoords: FloatBuffer) {
         if (width <= 0 || height <= 0) return
-        GLES20.glViewport(0, 0, width, height)
+        if (viewportWindow !== window || viewportWidth != width || viewportHeight != height) {
+            GLES20.glViewport(0, 0, width, height)
+            viewportWindow = window
+            viewportWidth = width
+            viewportHeight = height
+        }
+        val nearest = window === centerEgl && width == FRAME_WIDTH && height == FRAME_HEIGHT
+        if (filterWindow !== window || nearestFilter != nearest) {
+            val filter = if (nearest) GLES20.GL_NEAREST else GLES20.GL_LINEAR
+            GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, filter)
+            GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, filter)
+            filterWindow = window
+            nearestFilter = nearest
+        }
         GLES20.glClearColor(0f, 0f, 0f, 1f)
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
-        GLES20.glUseProgram(program)
-        quadPositions.position(0)
-        GLES20.glEnableVertexAttribArray(positionAttr)
-        GLES20.glVertexAttribPointer(positionAttr, 2, GLES20.GL_FLOAT, false, 0, quadPositions)
         texCoords.position(0)
-        GLES20.glEnableVertexAttribArray(texCoordAttr)
         GLES20.glVertexAttribPointer(texCoordAttr, 2, GLES20.GL_FLOAT, false, 0, texCoords)
         GLES20.glUniformMatrix4fv(texMatrixUniform, 1, false, texMatrix, 0)
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+    }
+
+    private fun bindStaticGlState() {
+        GLES20.glDisable(GLES20.GL_DITHER)
+        GLES20.glDisable(GLES20.GL_BLEND)
+        GLES20.glDisable(GLES20.GL_DEPTH_TEST)
+        GLES20.glDisable(GLES20.GL_CULL_FACE)
+        GLES20.glUseProgram(program)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, textureId)
         GLES20.glUniform1i(samplerUniform, 0)
-        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
-        GLES20.glDisableVertexAttribArray(positionAttr)
-        GLES20.glDisableVertexAttribArray(texCoordAttr)
+        quadPositions.position(0)
+        GLES20.glEnableVertexAttribArray(positionAttr)
+        GLES20.glVertexAttribPointer(positionAttr, 2, GLES20.GL_FLOAT, false, 0, quadPositions)
+        GLES20.glEnableVertexAttribArray(texCoordAttr)
+    }
+
+    private fun makeCurrent(eglDisplay: EGLDisplay, window: EGLSurface, eglContext: EGLContext): Boolean {
+        if (boundWindow === window) return true
+        val ok = EGL14.eglMakeCurrent(eglDisplay, window, window, eglContext)
+        if (ok) {
+            boundWindow = window
+            viewportWindow = null
+        } else {
+            boundWindow = null
+        }
+        return ok
+    }
+
+    private fun chooseConfig(eglDisplay: EGLDisplay): EGLConfig? {
+        val strict = intArrayOf(
+            EGL14.EGL_RED_SIZE, 8,
+            EGL14.EGL_GREEN_SIZE, 8,
+            EGL14.EGL_BLUE_SIZE, 8,
+            EGL14.EGL_ALPHA_SIZE, 0,
+            EGL14.EGL_DEPTH_SIZE, 0,
+            EGL14.EGL_STENCIL_SIZE, 0,
+            EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+            EGL14.EGL_NONE,
+        )
+        val loose = intArrayOf(
+            EGL14.EGL_RED_SIZE, 8,
+            EGL14.EGL_GREEN_SIZE, 8,
+            EGL14.EGL_BLUE_SIZE, 8,
+            EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+            EGL14.EGL_NONE,
+        )
+        return chooseOne(eglDisplay, strict) ?: chooseOne(eglDisplay, loose)
+    }
+
+    private fun chooseOne(eglDisplay: EGLDisplay, attributes: IntArray): EGLConfig? {
+        val configs = arrayOfNulls<EGLConfig>(1)
+        val count = IntArray(1)
+        if (!EGL14.eglChooseConfig(eglDisplay, attributes, 0, configs, 0, 1, count, 0) || count[0] <= 0) {
+            return null
+        }
+        return configs[0]
     }
 
     private fun buildProgram(): Boolean {
@@ -488,6 +543,9 @@ internal class FlyTextureMirror(
         }
         centerEgl = null
         clusterEgl = null
+        boundWindow = null
+        viewportWindow = null
+        filterWindow = null
         if (eglDisplay != null && eglContext != null) {
             EGL14.eglDestroyContext(eglDisplay, eglContext)
             EGL14.eglTerminate(eglDisplay)

@@ -15,11 +15,21 @@ interface MediaSink {
     fun onVideoCodec(type: Int, codec: VideoCodec) {}
     fun onVideoConfig(type: Int, codecData: ByteArray) {}
     fun onVideoFrame(type: Int, naluBytes: ByteArray) {}
+    fun onVideoFrame(type: Int, frame: com.shilapi.xcertplay.media.PooledBuffer) {
+        val copy = frame.data.copyOf(frame.length)
+        frame.release()
+        onVideoFrame(type, copy)
+    }
     fun setVideoRecoveryHandler(type: Int, handler: () -> Unit) {}
     fun setVideoDiagnosticHandler(type: Int, handler: (String) -> Unit) {}
     fun onScreenStreamActive(type: Int, active: Boolean) {}
     fun onAudioStarted(type: Int, format: AudioFormat, firstSample: Int) {}
     fun onAudioRtp(type: Int, format: AudioFormat, rtp: ByteArray, sample: Int) {}
+    fun onAudioRtp(type: Int, format: AudioFormat, packet: com.shilapi.xcertplay.media.PooledBuffer, sample: Int) {
+        val copy = packet.data.copyOf(packet.length)
+        packet.release()
+        onAudioRtp(type, format, copy, sample)
+    }
     fun onAudioStopped(type: Int) {}
     fun onMicrophoneStarted(type: Int, config: MicrophoneConfig) {}
     fun onMicrophoneStopped(type: Int) {}
@@ -92,6 +102,9 @@ class CarPlayMediaEngine(
                 override fun onCodec(codec: VideoCodec) = sink.onVideoCodec(type, codec)
                 override fun onConfig(codecData: ByteArray) = sink.onVideoConfig(type, codecData)
                 override fun onFrame(naluBytes: ByteArray) = sink.onVideoFrame(type, naluBytes)
+
+                override fun onPooledFrame(frame: com.shilapi.xcertplay.media.PooledBuffer) =
+                    sink.onVideoFrame(type, frame)
                 override fun onClosed(cause: Throwable?) {
                     Log.w(
                         TAG,
@@ -150,6 +163,27 @@ class CarPlayMediaEngine(
 
                 override fun onRtp(rtp: ByteArray, sample: Int) =
                     sink.onAudioRtp(type, format, rtp, sample)
+
+                override fun onPooledRtp(packet: com.shilapi.xcertplay.media.PooledBuffer, sample: Int) =
+                    sink.onAudioRtp(type, format, packet, sample)
+
+                override fun onPooledPacket(
+                    wire: ByteArray,
+                    wireLength: Int,
+                    packet: com.shilapi.xcertplay.media.PooledBuffer?,
+                    sample: Int?,
+                    error: Throwable?,
+                ) {
+                    if (capture != null) {
+                        capture.record(
+                            wire,
+                            wireLength,
+                            packet?.data?.copyOf(packet.length),
+                            sample,
+                            error,
+                        )
+                    }
+                }
 
                 override fun onPacket(
                     wire: ByteArray,
