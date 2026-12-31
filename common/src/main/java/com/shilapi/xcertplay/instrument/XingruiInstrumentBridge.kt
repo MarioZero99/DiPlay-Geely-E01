@@ -472,6 +472,35 @@ internal class XingruiInstrumentBridge(context: Context) {
     }
 
     /**
+     * 飞屏隐藏仪表底部原厂音乐卡片：发 `onSourceChanged(-1)`，触发东软 `MediaBean` 的
+     * `i == -1` 分支，直接下发 `-102`（CAN 音源字节 `0x08` = 关屏/无音源）。
+     *
+     * 注：常规 `clearMedia()` 走 `source=2`（BTAudio）会被 `MediaBean` 在 `i2 == 2` 处提前
+     * 拦截，只下发空格而不会发 `0x08`。之后恢复播放时 `updateMedia` 会先 `onSourceChanged(2)`
+     * 重新打开音源。
+     */
+    fun hideMedia() {
+        if (!isSupported || executor.isShutdown) return
+        val gen = bumpGenerationAndClearSentState()
+        cancelAllPending()
+        lastCachedMedia = null
+
+        executor.execute {
+            coverSlotManager.clear()
+            if (!claimClearSentState(gen)) return@execute
+            try {
+                if (liveListeners().isEmpty()) return@execute
+                eachMediaService(onMissing = {}) { label, service ->
+                    service.onSourceChanged(-1)
+                    DiagLog.i(TAG, "Hid Xingrui IPK media via source=-1 (CAN 0x08) from $label (gen=$gen)")
+                }
+            } catch (t: Throwable) {
+                DiagLog.e(TAG, "Error in hideMedia", t)
+            }
+        }
+    }
+
+    /**
      * 关掉「仪表媒体信息」。加一次代数，取消暂存，清空缓存和上次发送记录，然后只排一笔清屏。
      * 清屏任务真正执行时再清一次上次发送记录。正在进行的东软调用返回后还会写回歌名，这笔清屏排在它后面。
      * 服务不在也要清记录。不解绑，不把 released 设为 true。之后的新歌用新代数继续发。

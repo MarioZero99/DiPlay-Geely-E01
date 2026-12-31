@@ -16,6 +16,8 @@
     <string name="experimental_voice_governance_title">Native voice governance</string>
     <string name="cluster_media_metadata_title">Cluster media metadata (experimental)</string>
     <string name="cluster_media_metadata_description">Synchronizes song title, artist and artwork to the instrument cluster media card. Updates on track changes without interrupting playback or main display.</string>
+    <string name="cluster_fly_hide_native_bars_title">Hide cluster top &amp; bottom bars</string>
+    <string name="cluster_fly_hide_native_bars_description">Skips the native top navigation box (1899) and clears the bottom media card while mirroring onto the instrument cluster. Turn off to restore top TBT sync.</string>
     <string name="suppress_native_voice_title">Suppress background voice (natp + xiaoka)</string>
     <string name="suppress_native_voice_desc" formatted="false">Reclaims 320MB+ RAM and 40% CPU. Automatically restores on exit or reboot.</string>
     <string name="suppress_native_voice_confirm_body">Enabling will temporarily disable the car’s native voice assistant. The microphone will be exclusively used by CarPlay. Native voice will be restored when exiting the app. Proceed?</string>

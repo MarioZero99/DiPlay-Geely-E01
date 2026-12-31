@@ -31,12 +31,12 @@ object XingruiTbtEncoder {
         if (!guidance.routeActive) return clearFrames()
         val out = ArrayList<ByteArray>(10)
         out.add(byteArrayOf(SUB_ICON.toByte(), icon(guidance.maneuverType, guidance.drivingSide).toByte()))
-        addDistance(out, SUB_TOTAL_UNIT, guidance.remainingMeters)
-        addDistance(out, SUB_NEXT_UNIT, guidance.distanceMeters.toLong())
-        val seconds = guidance.remainingSeconds
-        if (seconds != null && seconds >= 0L) {
-            out.add(word(SUB_ETA_MINUTES, (seconds / 60.0).roundToLong()))
-        }
+        // Match IPKServer's CAN_SetInfo.a(): always emit total distance (8/9) and ETA (12),
+        // defaulting missing fields to 0 so the MCU always receives a complete 7..14 bundle.
+        addDistance(out, SUB_TOTAL_UNIT, guidance.remainingMeters ?: 0L)
+        addDistance(out, SUB_NEXT_UNIT, guidance.distanceMeters.toLong().coerceAtLeast(0L))
+        val seconds = (guidance.remainingSeconds ?: 0L).coerceAtLeast(0L)
+        out.add(word(SUB_ETA_MINUTES, (seconds / 60.0).roundToLong()))
         out.add(byteArrayOf(SUB_FINISH.toByte(), 0))
         addRoad(out, guidance.roadName.ifBlank { " " })
         return out
@@ -56,50 +56,20 @@ object XingruiTbtEncoder {
     )
 
     /**
-     * Returns only the changed sub-commands compared to [previous], avoiding unnecessary UTF-16LE
-     * road-name reassembly when only distance or ETA ticked. Also emits zeroed clear frames when
-     * optional fields (total/next distance or ETA) disappear between updates, and always includes
-     * `[15, 0]` when any guidance field changed.
+     * Returns the full [next] frame bundle whenever any sub-command changed compared to [previous],
+     * or an empty list when the encoded bundle is byte-for-byte identical.
+     *
+     * Xingrui `IPKServer`'s `CAN_SetInfo.a()` always sends the complete `7..14` group on every
+     * update; sending partial delta frames (omitting `7`, `13`, `14`) leaves the MCU's top TBT
+     * box stuck on the initial frame.
      */
     fun diff(previous: List<ByteArray>?, next: List<ByteArray>): List<ByteArray> {
         if (previous == null) return next
-        val textChanged = !sameGroup(previous, next, SUB_ROAD_LEN, SUB_ROAD_CHUNK)
-        val removedClears = ArrayList<ByteArray>(5)
-        if (hasSub(previous, SUB_TOTAL_UNIT) && !hasSub(next, SUB_TOTAL_UNIT)) {
-            removedClears.add(byteArrayOf(SUB_TOTAL_UNIT.toByte(), 0))
-            removedClears.add(byteArrayOf((SUB_TOTAL_UNIT + 1).toByte(), 0, 0))
+        if (previous.size == next.size && previous.indices.all { previous[it].contentEquals(next[it]) }) {
+            return emptyList()
         }
-        if (hasSub(previous, SUB_NEXT_UNIT) && !hasSub(next, SUB_NEXT_UNIT)) {
-            removedClears.add(byteArrayOf(SUB_NEXT_UNIT.toByte(), 1))
-            removedClears.add(byteArrayOf((SUB_NEXT_UNIT + 1).toByte(), 0, 0))
-        }
-        if (hasSub(previous, SUB_ETA_MINUTES) && !hasSub(next, SUB_ETA_MINUTES)) {
-            removedClears.add(byteArrayOf(SUB_ETA_MINUTES.toByte(), 0, 0))
-        }
-        var anyChanged = textChanged || removedClears.isNotEmpty()
-        for (packet in next) {
-            val sub = packet[0].toInt() and 0xFF
-            if (sub < SUB_ROAD_LEN || sub > SUB_FINISH) {
-                anyChanged = anyChanged || !sameGroup(previous, next, sub, sub)
-            }
-        }
-        if (!anyChanged) return emptyList()
-        val out = ArrayList<ByteArray>(next.size + removedClears.size)
-        out.addAll(removedClears)
-        for (packet in next) {
-            val sub = packet[0].toInt() and 0xFF
-            val include = when (sub) {
-                SUB_FINISH -> true
-                SUB_ROAD_LEN, SUB_ROAD_CHUNK -> textChanged
-                else -> !sameGroup(previous, next, sub, sub)
-            }
-            if (include) out.add(packet)
-        }
-        return out
+        return next
     }
-
-    private fun hasSub(packets: List<ByteArray>, sub: Int): Boolean =
-        packets.any { (it[0].toInt() and 0xFF) == sub }
 
     /** Maps Apple iAP2 maneuver type + driving side to Xingrui E01 `IPKServer` arrow icon ID. */
     fun icon(appleType: Int, drivingSide: Int): Int {
@@ -182,15 +152,5 @@ object XingruiTbtEncoder {
     private fun word(sub: Int, value: Long): ByteArray {
         val clamped = value.coerceIn(0L, 65535L).toInt()
         return byteArrayOf(sub.toByte(), (clamped ushr 8).toByte(), (clamped and 0xFF).toByte())
-    }
-
-    private fun sameGroup(a: List<ByteArray>, b: List<ByteArray>, first: Int, last: Int): Boolean {
-        val ga = a.filter { (it[0].toInt() and 0xFF) in first..last }
-        val gb = b.filter { (it[0].toInt() and 0xFF) in first..last }
-        if (ga.size != gb.size) return false
-        for (i in ga.indices) {
-            if (!ga[i].contentEquals(gb[i])) return false
-        }
-        return true
     }
 }

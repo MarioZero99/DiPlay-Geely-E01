@@ -91,6 +91,7 @@ import com.shilapi.xcertplay.orchestration.AttemptTracker
 import com.shilapi.xcertplay.orchestration.CarPlayController
 import com.shilapi.xcertplay.ui.theme.ThemeSchedule
 import com.shilapi.xcertplay.vehicle.XingruiDayNightSource
+import com.shilapi.xcertplay.vehicle.XingruiVehicleTelemetryProbe
 import com.shilapi.xcertplay.orchestration.CarPlayRuntimeConfig
 import com.shilapi.xcertplay.orchestration.CarPlayFailureReason
 import com.shilapi.xcertplay.orchestration.CarPlayStatus
@@ -210,12 +211,15 @@ class CarPlayHostActivity : ComponentActivity() {
     @Volatile private var vehicleDarkMode: Boolean? = null
     /** True between NAV_ON and NAV_OFF while the cluster accepts opcode 1899 TBT updates. */
     @Volatile private var flyNavActive = false
+    /** True when the current fly session skips native top TBT (1899) and bottom media UI. */
+    @Volatile private var flyHideNativeClusterBars = false
     /** Incremented on every NAV_ON/NAV_OFF reset so queued TBT tasks cannot race cleanup. */
     @Volatile private var flyNavEpoch = 0L
     private val flyTbtLock = Any()
     private var lastTbtGuidance: CarPlayRouteGuidance? = null
     private var lastTbtFrames: List<ByteArray>? = null
     private var lastTbtSentMs: Long = 0L
+    private var lastTbtLogMs: Long = 0L
     private val flyTbtExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "diplay-fly-tbt").apply { isDaemon = true }
     }
@@ -636,6 +640,7 @@ class CarPlayHostActivity : ComponentActivity() {
         // to prevent disk I/O from stalling the main thread.
         PerfTrace.span("startup/session-log", warnAboveMs = 100) { initializeSessionLog() }
         darkMode = resolveEffectiveCarDarkMode(resources.configuration.uiMode)
+        XingruiVehicleTelemetryProbe.probeAsync(this)
         dayNightSource = XingruiDayNightSource.create(this) { nextVehicleDark ->
             runOnUiThread {
                 if (isFinishing || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1 && isDestroyed)) {
@@ -2319,6 +2324,7 @@ class CarPlayHostActivity : ComponentActivity() {
         }
         displayDiagnosticAttempt = DisplayDiagnosticSnapshot.currentAttempt(this)
         controller = snapshot.controller
+        snapshot.controller.routeGuidanceListener = { guidance -> onClusterRouteGuidance(guidance) }
         sink = snapshot.sink
         CarPlayMediaKeys.bindAudioFocusTarget(snapshot.sink::onExternalAudioFocus)
         CarPlayMediaKeys.onSessionLiveChanged(snapshot.controller.hasLiveAirPlaySession())
@@ -2980,15 +2986,18 @@ class CarPlayHostActivity : ComponentActivity() {
     private fun resetClusterTbtState() {
         flyNavEpoch++
         flyNavActive = false
+        flyHideNativeClusterBars = false
+        CarPlayMediaKeys.setClusterFlySuppressMedia(false)
         synchronized(flyTbtLock) {
             lastTbtGuidance = null
             lastTbtFrames = null
             lastTbtSentMs = 0L
+            lastTbtLogMs = 0L
         }
     }
 
     private fun onClusterRouteGuidance(guidance: CarPlayRouteGuidance) {
-        if (!flyNavActive) return
+        if (!flyNavActive || flyHideNativeClusterBars) return
         val epoch = flyNavEpoch
         val now = System.currentTimeMillis()
         var shouldLog = false
@@ -3006,13 +3015,14 @@ class CarPlayHostActivity : ComponentActivity() {
             lastTbtGuidance = guidance
             lastTbtFrames = encoded
             lastTbtSentMs = now
-            shouldLog = urgent
+            shouldLog = urgent || (now - lastTbtLogMs >= FLY_TBT_LOG_INTERVAL_MS)
+            if (shouldLog) lastTbtLogMs = now
             delta
         }
         try {
             flyTbtExecutor.execute {
                 // Guard against NAV_OFF having run while this frame sat in the executor queue.
-                if (epoch != flyNavEpoch || !flyNavActive) return@execute
+                if (epoch != flyNavEpoch || !flyNavActive || flyHideNativeClusterBars) return@execute
                 val ok = ClusterFlyMcu.send1899Frames(framesToSend)
                 if (!ok) {
                     DiagLog.w(ClusterFlyLog.TAG, "fly.tbt 1899 send failed frames=${framesToSend.size}")
@@ -3033,29 +3043,36 @@ class CarPlayHostActivity : ComponentActivity() {
     /**
      * Executes the E01 cluster projection sequence verified against Xingrui `IPKServer` /
      * `Extraservice` and `06Link`:
-     * - `NAV_ON`: `1899 [15,0]` -> `1899 [6,1]` -> `1900 [1,1]` -> `1899` bootstrap TBT frames,
-     *   then hides `IPKServer`'s `AlbumService` (`type=2026`) on Display 1.
+     * - `NAV_ON`: `1899 [15,0]` -> `1899 [6,1]` -> `1900 [1,1]` -> `1899` bootstrap TBT frames
+     *   (or `1900 [1,1]` alone when hiding native cluster bars), then hides `IPKServer`'s
+     *   `AlbumService` (`type=2026`) on Display 1.
      * - `FLY_LEFT` / `FLY_RIGHT`: direct `1885 [74, 1/2]` to `RpcService`.
-     * - `NAV_OFF`: `1899` reset frames (with `[15,1]` and 5-byte UTF-16LE space) -> `1899 [6,0]`
-     *   -> `1900 [1,0]`, then restores `AlbumService` (`isShow=true`).
+     * - `NAV_OFF`: `1899` reset frames (when TBT box was enabled) -> `1899 [6,0]` -> `1900 [1,0]`,
+     *   then restores `AlbumService` (`isShow=true`) and media metadata sync.
      */
     private fun sendFlyCommand(command: FlyCommand): Boolean = when (command) {
         FlyCommand.NAV_ON -> {
-            val result = ClusterFlyMcu.sendNavInitDetailed()
-            DiagLog.i(ClusterFlyLog.TAG, ClusterFlyLog.mcu1899(true, result.ok1899))
+            val hideNativeBars = AirPlayPersistence.loadClusterFlyHideNativeBars(this)
+            val result = ClusterFlyMcu.sendNavInitDetailed(includeTbtBox = !hideNativeBars)
+            DiagLog.i(ClusterFlyLog.TAG, "${ClusterFlyLog.mcu1899(true, result.ok1899)} hideBars=$hideNativeBars")
             DiagLog.i(ClusterFlyLog.TAG, ClusterFlyLog.mcu1900(true, result.ok1900))
             if (result.allOk) {
                 flyNavEpoch++
                 flyNavActive = true
+                flyHideNativeClusterBars = hideNativeBars
                 synchronized(flyTbtLock) {
                     lastTbtGuidance = null
                     lastTbtFrames = null
                     lastTbtSentMs = 0L
+                    lastTbtLogMs = 0L
                 }
                 setClusterAlbumVisible(false)
-                val current = controller?.currentRouteGuidance
-                if (current != null && current.routeActive) {
-                    onClusterRouteGuidance(current)
+                CarPlayMediaKeys.setClusterFlySuppressMedia(hideNativeBars)
+                if (!hideNativeBars) {
+                    val current = controller?.currentRouteGuidance
+                    if (current != null && current.routeActive) {
+                        onClusterRouteGuidance(current)
+                    }
                 }
             }
             FlyTrace.captureProtocol("nav-on-300", 300L)
@@ -3063,9 +3080,10 @@ class CarPlayHostActivity : ComponentActivity() {
         }
 
         FlyCommand.NAV_OFF -> {
+            val wasHidden = flyHideNativeClusterBars
             resetClusterTbtState()
-            val result = ClusterFlyMcu.sendNavCleanupDetailed()
-            DiagLog.i(ClusterFlyLog.TAG, ClusterFlyLog.mcu1899(false, result.ok1899))
+            val result = ClusterFlyMcu.sendNavCleanupDetailed(includeTbtBox = !wasHidden)
+            DiagLog.i(ClusterFlyLog.TAG, "${ClusterFlyLog.mcu1899(false, result.ok1899)} hideBars=$wasHidden")
             DiagLog.i(ClusterFlyLog.TAG, ClusterFlyLog.mcu1900(false, result.ok1900))
             restoreClusterAlbumIfHidden()
             FlyTrace.captureProtocol("nav-off-300", 300L)
@@ -3652,6 +3670,7 @@ class CarPlayHostActivity : ComponentActivity() {
         /** The window is torn down even if the decoder never acknowledges the restore. */
         const val FLY_TEARDOWN_FALLBACK_MILLIS = 1_000L
         const val FLY_TBT_MIN_INTERVAL_MS = 1_000L
+        const val FLY_TBT_LOG_INTERVAL_MS = 5_000L
         val FLY_WARNING_BACKGROUND = 0xCC000000.toInt()
         const val LOG_RETENTION_MILLIS = 5 * 60_000L
         const val DISPLAY_CHANGE_DEBOUNCE_MILLIS = 500L

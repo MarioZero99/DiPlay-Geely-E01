@@ -75,6 +75,7 @@ object AirPlayPersistence {
     private const val KEY_FPS = "display_fps"
     private const val KEY_MEDIA_BUFFER_MS = "media_buffer_ms"
     private const val KEY_CLUSTER_MEDIA_METADATA = "cluster_media_metadata_enabled"
+    private const val KEY_CLUSTER_FLY_HIDE_NATIVE_BARS = "cluster_fly_hide_native_bars"
     private const val KEY_CLUSTER_MEDIA_SOURCE = "cluster_media_source"
     private const val KEY_WIDTH_PHYSICAL_MM = "display_width_physical_mm"
     private const val KEY_PHYSICAL_SIZE_BASIS = "display_physical_size_basis"
@@ -668,6 +669,13 @@ object AirPlayPersistence {
 
     fun saveClusterMediaMetadataEnabled(context: Context, enabled: Boolean) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY_CLUSTER_MEDIA_METADATA, enabled).apply()
+    }
+
+    fun loadClusterFlyHideNativeBars(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_CLUSTER_FLY_HIDE_NATIVE_BARS, true)
+
+    fun saveClusterFlyHideNativeBars(context: Context, hide: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY_CLUSTER_FLY_HIDE_NATIVE_BARS, hide).apply()
     }
 
     const val SOURCE_USB = 0

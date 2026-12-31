@@ -157,17 +157,22 @@ object ClusterFlyMcu {
     /**
      * Full E01 navigation teardown: `1899` reset frames (with `[15, 1]` finish flag and 5-byte
      * UTF-16LE space) -> `1899 [6, 0]` -> `1900 [1, 0]`.
+     *
+     * Pass `includeTbtBox = false` when `NAV_ON` skipped `1899` init so teardown does not flash
+     * the native top TBT overlay.
      */
-    fun sendNavCleanup(binder: IBinder? = lookup()): Boolean =
-        sendNavCleanupDetailed(binder).allOk
+    fun sendNavCleanup(includeTbtBox: Boolean = true, binder: IBinder? = lookup()): Boolean =
+        sendNavCleanupDetailed(includeTbtBox, binder).allOk
 
-    fun sendNavCleanupDetailed(binder: IBinder? = lookup()): NavMcuResult {
+    fun sendNavCleanupDetailed(includeTbtBox: Boolean = true, binder: IBinder? = lookup()): NavMcuResult {
         val resolved = binder ?: return NavMcuResult(ok1899 = false, ok1900 = false)
         var ok1899 = true
-        for (frame in guideFrames1899(false)) {
-            ok1899 = send(OPCODE_1899, frame, resolved) && ok1899
+        if (includeTbtBox) {
+            for (frame in guideFrames1899(false)) {
+                ok1899 = send(OPCODE_1899, frame, resolved) && ok1899
+            }
+            ok1899 = send1899(false, resolved) && ok1899
         }
-        ok1899 = send1899(false, resolved) && ok1899
         val ok1900 = send1900(false, resolved)
         return NavMcuResult(ok1899 = ok1899, ok1900 = ok1900)
     }

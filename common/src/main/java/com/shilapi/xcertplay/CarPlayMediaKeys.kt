@@ -80,6 +80,10 @@ internal object CarPlayMediaKeys {
         backend.onClusterMetadataEnabledChanged(enabled)
     }
 
+    fun setClusterFlySuppressMedia(suppress: Boolean) = mainHandler.post {
+        backend.setClusterFlySuppressMedia(suppress)
+    }
+
     /**
      * Whether a CarPlay session is live, as the system's media-button routing sees it.
      *
@@ -374,6 +378,7 @@ internal object CarPlayMediaKeys {
         fun regainFocus()
         fun dispatch(event: KeyEvent): Boolean
         fun onClusterMetadataEnabledChanged(enabled: Boolean)
+        fun setClusterFlySuppressMedia(suppress: Boolean)
         fun onSessionLiveChanged(live: Boolean)
         fun wheelHeld(): Boolean
         fun dropWheelTarget()
@@ -404,6 +409,7 @@ internal object CarPlayMediaKeys {
         }
 
         override fun onClusterMetadataEnabledChanged(enabled: Boolean) {}
+        override fun setClusterFlySuppressMedia(suppress: Boolean) {}
 
         override fun attach(context: Context, controller: CarPlayController) {
             if (this.controller !== controller) release()
@@ -492,6 +498,7 @@ internal object CarPlayMediaKeys {
         private var sessionToken: Any? = null
         private var lastPublishedNowPlaying: CarPlayNowPlaying? = null
         private var instrumentBridge: XingruiInstrumentBridge? = null
+        @Volatile private var clusterFlySuppressMedia: Boolean = false
         private data class ClusterLines(val line1: String?, val line2: String?)
         private var lastClusterLines: ClusterLines? = null
         private var lastLoggedRawLyricSignature: String? = null
@@ -522,13 +529,15 @@ internal object CarPlayMediaKeys {
                     lastPublishedNowPlaying?.title,
                     lastPublishedNowPlaying?.artist,
                 )
-                instrumentBridge?.updateMedia(
-                    lines.line1,
-                    lines.line2,
-                    lastPublishedNowPlaying?.album,
-                    playing,
-                    currentArtwork,
-                )
+                if (!clusterFlySuppressMedia) {
+                    instrumentBridge?.updateMedia(
+                        lines.line1,
+                        lines.line2,
+                        lastPublishedNowPlaying?.album,
+                        playing,
+                        currentArtwork,
+                    )
+                }
             }
         }
         private var currentArtwork: Bitmap? = null
@@ -685,7 +694,7 @@ internal object CarPlayMediaKeys {
                 filteredInfo.elapsedMillis?.let { if (it >= 0) lastKnownPosition = it }
             }
             if (!metadataChanged(previous, filteredInfo)) {
-                if (clusterChanged) {
+                if (clusterChanged && !clusterFlySuppressMedia) {
                     instrumentBridge?.updateMedia(
                         newLines.line1,
                         newLines.line2,
@@ -729,6 +738,26 @@ internal object CarPlayMediaKeys {
 
         private fun updateArtwork(bmp: Bitmap?) {
             currentArtwork = bmp
+        }
+
+        override fun setClusterFlySuppressMedia(suppress: Boolean) {
+            if (clusterFlySuppressMedia == suppress) return
+            clusterFlySuppressMedia = suppress
+            if (suppress) {
+                instrumentBridge?.hideMedia()
+            } else {
+                val currentContext = context ?: return
+                if (!sessionLive || !AirPlayPersistence.loadClusterMediaMetadataEnabled(currentContext)) return
+                val current = lastPublishedNowPlaying ?: return
+                val lines = lastClusterLines ?: ClusterLines(current.title, current.artist)
+                instrumentBridge?.updateMedia(
+                    lines.line1,
+                    lines.line2,
+                    current.album,
+                    current.playing,
+                    currentArtwork,
+                )
+            }
         }
 
         override fun onClusterMetadataEnabledChanged(enabled: Boolean) {
@@ -821,13 +850,15 @@ internal object CarPlayMediaKeys {
                 )
 
                 val lines = lastClusterLines ?: ClusterLines(nowPlaying?.title, nowPlaying?.artist)
-                instrumentBridge?.updateMedia(
-                    lines.line1,
-                    lines.line2,
-                    nowPlaying?.album,
-                    isPlaying,
-                    artwork,
-                )
+                if (!clusterFlySuppressMedia) {
+                    instrumentBridge?.updateMedia(
+                        lines.line1,
+                        lines.line2,
+                        nowPlaying?.album,
+                        isPlaying,
+                        artwork,
+                    )
+                }
                 DiagLog.d(TAG, "cluster metadata published: title=${nowPlaying?.title} artist=${nowPlaying?.artist} hasArt=${artwork != null}")
             }.onFailure { e ->
                 DiagLog.w(TAG, "failed to publish cluster metadata", e)

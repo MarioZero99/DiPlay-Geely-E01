@@ -1357,6 +1357,14 @@ class DiPlayActivity : ComponentActivity() {
                 AirPlayPersistence.saveClusterMediaMetadataEnabled(this, enabled)
                 CarPlayMediaKeys.onClusterMetadataEnabledChanged(enabled)
             }
+            toggle(
+                parent = card,
+                title = getString(R.string.cluster_fly_hide_native_bars_title),
+                description = getString(R.string.cluster_fly_hide_native_bars_description),
+                value = AirPlayPersistence.loadClusterFlyHideNativeBars(this),
+            ) { hide ->
+                AirPlayPersistence.saveClusterFlyHideNativeBars(this, hide)
+            }
         }
     }
 

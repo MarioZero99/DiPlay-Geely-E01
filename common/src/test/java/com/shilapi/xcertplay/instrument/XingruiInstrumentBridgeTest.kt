@@ -185,6 +185,18 @@ class XingruiInstrumentBridgeTest {
         assertTrue(!File(tempDir, "cover_0.jpg").exists())
     }
 
+    @Test
+    fun hideMedia_sendsSourceMinusOneForCanOff() {
+        bridge.updateMedia("Song", "Artist", "Album", isPlaying = true)
+        drain()
+        fakeService.callOrder.clear()
+
+        bridge.hideMedia()
+        drain()
+
+        assertEquals(listOf("onSourceChanged:-1"), fakeService.callOrder)
+    }
+
     private class TestDimTransListener : IDimTransListener.Stub() {
         data class MediaCall(
             val title: String?,

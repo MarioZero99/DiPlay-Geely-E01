@@ -41,7 +41,7 @@ class XingruiTbtEncoderTest {
     }
 
     @Test
-    fun diffSkipsUnchangedRoadChunksAndIncludesFinishFlag() {
+    fun diffSendsFullBundleWhenAnyFieldChangesAndSkipsIdenticalUpdates() {
         val first = XingruiTbtEncoder.encode(
             CarPlayRouteGuidance(
                 routeActive = true,
@@ -64,8 +64,8 @@ class XingruiTbtEncoderTest {
         )
         val delta = XingruiTbtEncoder.diff(first, second)
         val subs = delta.map { it[0].toInt() and 0xFF }.toSet()
-        assertTrue(8 in subs && 9 in subs && 11 in subs && 15 in subs)
-        assertTrue(10 !in subs && 13 !in subs && 14 !in subs && 7 !in subs && 12 !in subs)
+        // Must send full 7..14 bundle (matching IPKServer CAN_SetInfo.a()) so the MCU commits updates.
+        assertEquals(setOf(7, 8, 9, 10, 11, 12, 13, 14, 15), subs)
         assertTrue(XingruiTbtEncoder.diff(second, second).isEmpty())
     }
 
@@ -90,17 +90,7 @@ class XingruiTbtEncoderTest {
     }
 
     @Test
-    fun diffClearsRemovedRemainingDistanceAndEta() {
-        val withValues = XingruiTbtEncoder.encode(
-            CarPlayRouteGuidance(
-                routeActive = true,
-                maneuverType = 1,
-                distanceMeters = 200,
-                remainingMeters = 1500L,
-                remainingSeconds = 180L,
-                roadName = "顺通路",
-            ),
-        )
+    fun encodeAlwaysEmitsZeroedRemainingDistanceAndEtaWhenNull() {
         val withoutOptionals = XingruiTbtEncoder.encode(
             CarPlayRouteGuidance(
                 routeActive = true,
@@ -111,10 +101,9 @@ class XingruiTbtEncoderTest {
                 roadName = "顺通路",
             ),
         )
-        val delta = XingruiTbtEncoder.diff(withValues, withoutOptionals)
-        assertArrayEquals(byteArrayOf(8, 0), delta.first { it[0].toInt() == 8 })
-        assertArrayEquals(byteArrayOf(9, 0, 0), delta.first { it[0].toInt() == 9 })
-        assertArrayEquals(byteArrayOf(12, 0, 0), delta.first { it[0].toInt() == 12 })
-        assertArrayEquals(byteArrayOf(15, 0), delta.first { it[0].toInt() == 15 })
+        assertArrayEquals(byteArrayOf(8, 1), withoutOptionals.first { it[0].toInt() == 8 })
+        assertArrayEquals(byteArrayOf(9, 0, 0), withoutOptionals.first { it[0].toInt() == 9 })
+        assertArrayEquals(byteArrayOf(12, 0, 0), withoutOptionals.first { it[0].toInt() == 12 })
+        assertArrayEquals(byteArrayOf(15, 0), withoutOptionals.first { it[0].toInt() == 15 })
     }
 }
